@@ -112,9 +112,12 @@ struct Args {
     /// gen 1 and gen 2: show the settings screens in the 3rd generation's dark colours, and the boot logo on black; requires compatible stock palette code
     #[arg(long, help_heading = "Root filesystem options")]
     dark_theme: bool,
-    /// run nlclient's backplate simulator: 1H1C, simulated temperature
+    /// simulate 1H1C equipment for detached operation; temperature and humidity simulation is separate
     #[arg(long, help_heading = "Root filesystem options")]
     backplate_sim: bool,
+    /// simulate temperature and humidity too, for testing (needs --backplate-sim)
+    #[arg(long, requires = "backplate_sim", help_heading = "Root filesystem options")]
+    backplate_sim_temperature: bool,
     /// let the unit install updates the release key does not sign (a developer's own builds), and older versions
     #[arg(long, help_heading = "Root filesystem options")]
     allow_unsigned_updates: bool,
@@ -222,6 +225,7 @@ impl Args {
             root_password: self.root_password.clone(),
             ntp_server: self.ntp_server.clone(),
             backplate_sim: self.backplate_sim,
+            backplate_sim_temperature: self.backplate_sim_temperature,
             allow_unsigned_updates: self.allow_unsigned_updates,
             block_cloud: self.block_cloud,
             mqtt: self.mqtt.clone(),
@@ -495,6 +499,17 @@ fn update() -> unfr0zen_host::Result<String> {
 mod logged_arguments_tests {
     use super::{logged_arguments, Args};
     use clap::Parser;
+
+    #[test]
+    fn detached_equipment_does_not_implicitly_simulate_temperature() {
+        let args = Args::try_parse_from(["unfr0zen", "--backplate-sim"]).unwrap();
+        let inputs = args.setup_inputs();
+        assert!(inputs.backplate_sim && !inputs.backplate_sim_temperature);
+        assert!(Args::try_parse_from(["unfr0zen", "--backplate-sim-temperature"]).is_err());
+        let args = Args::try_parse_from(["unfr0zen", "--backplate-sim", "--backplate-sim-temperature"]).unwrap();
+        let inputs = args.setup_inputs();
+        assert!(inputs.backplate_sim_temperature);
+    }
 
     #[test]
     fn public_key_flag_requires_ssh_and_logs_only_its_filename() {

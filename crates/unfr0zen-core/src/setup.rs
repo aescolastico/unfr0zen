@@ -20,7 +20,7 @@ pub const DEFAULT_ROOT_PASSWORD: &str = "unfr0zen";
 pub const DEFAULT_NTP_SERVER: &str = "pool.ntp.org";
 /// ntpd and connman's fallback name the time server; 6.4-8 has no ntpd.
 const NTP_LINES: [(&str, &str); 2] = [("etc/ntp.conf", "server "), ("etc/connman/main.conf", "FallbackTimeservers = ")];
-/// nlclient's backplate simulator: run it as 1H1C with made-up temperature and humidity.
+/// nlclient's equipment and sensor simulation settings, controlled separately.
 const BACKPLATE_SIM: [&str; 3] =
     ["backplatesimulationrun", "backplatesimulationhvactype", "backplatesimulatetempandhum"];
 /// A Heat Link model (Display-3.x, Display-5.x) whose radio nestlocal holds
@@ -372,10 +372,14 @@ pub fn set_up_ntp(tree: &mut Tree, server: &str) -> Result<()> {
 
 /// Without the flag the simulator is set off, as in stock, so a run without
 /// it undoes an earlier one.
-pub fn set_up_backplate_sim(tree: &mut Tree, enabled: bool) -> Result<()> {
+pub fn set_up_backplate_sim(tree: &mut Tree, equipment: bool, temperature: bool) -> Result<()> {
+    if temperature && !equipment {
+        return device("temperature and humidity simulation requires equipment simulation");
+    }
     let mut content = text(tree, "etc/nestlabs/client.config")?;
-    let value = if enabled { "1" } else { "0" };
     for key in BACKPLATE_SIM {
+        let enabled = if key == "backplatesimulatetempandhum" { temperature } else { equipment };
+        let value = if enabled { "1" } else { "0" };
         let setting = regex(&format!(r#"<a key="{key}" value="[^"]*"/>"#));
         if setting.find_iter(&content).count() != 1 {
             return device(format!("expected one {key} setting in client.config"));
@@ -536,6 +540,8 @@ pub struct Options {
     /// An empty name means DEFAULT_NTP_SERVER.
     pub ntp_server: Option<String>,
     pub backplate_sim: bool,
+    /// Use made-up temperature and humidity with the simulated equipment.
+    pub backplate_sim_temperature: bool,
     /// Nest's and Google's names resolve to nowhere, and connmand and
     /// nlclient check for the internet at Cloudflare instead.
     pub block_cloud: bool,
@@ -1027,6 +1033,9 @@ pub fn set_up_with_screen<V: Volume>(
     if options.thread.is_some() && (options.matter.is_none() || options.zigbee) {
         return device("Matter over Thread requires Matter and exclusive radio access");
     }
+    if options.backplate_sim_temperature && !options.backplate_sim {
+        return device("--backplate-sim-temperature needs --backplate-sim");
+    }
     if options.ssh_key_only && (!options.ssh || options.ssh_public_key.is_none()) {
         return device("SSH without password login needs SSH and a public key to log in with");
     }
@@ -1208,7 +1217,7 @@ pub fn set_up_with_screen<V: Volume>(
             }
         }
     }
-    set_up_backplate_sim(&mut tree, options.backplate_sim)?;
+    set_up_backplate_sim(&mut tree, options.backplate_sim, options.backplate_sim_temperature)?;
     log::info!("Setting up hosts, profile and nlclient's cloud");
     fetch(volume, &mut tree, &mut originals, &["etc/hosts"], options.block_cloud, true)?;
     if tree.contains_key("etc/hosts") {
@@ -2102,6 +2111,27 @@ esac
 
     fn names(changes: &[Change]) -> BTreeSet<&str> {
         changes.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn equipment_and_sensor_simulation_can_be_enabled_and_removed_separately() {
+        let mut volume = FakeVolume::new(stock());
+        let simulated = Options { backplate_sim: true, backplate_sim_temperature: true, ..options() };
+        for (settings, expected) in [
+            (simulated.clone(), [1, 1, 1]),
+            (Options { backplate_sim_temperature: false, ..simulated }, [1, 1, 0]),
+            (options(), [0, 0, 0]),
+        ] {
+            set_up(&mut volume, &settings, false).unwrap();
+            let config = volume.text("etc/nestlabs/client.config");
+            for (key, value) in BACKPLATE_SIM.into_iter().zip(expected) {
+                assert!(config.contains(&format!("<a key=\"{key}\" value=\"{value}\"/>")), "{config}");
+            }
+            assert!(set_up(&mut volume, &settings, false).unwrap().is_empty());
+        }
+        let before = volume.files.clone();
+        assert!(set_up(&mut volume, &Options { backplate_sim_temperature: true, ..options() }, false).is_err());
+        assert_eq!(volume.files, before, "invalid sensor simulation writes nothing");
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub struct SetupInputs {
     pub root_password: Option<String>,
     pub ntp_server: Option<String>,
     pub backplate_sim: bool,
+    pub backplate_sim_temperature: bool,
     /// The unit installs updates that the release key does not sign.
     pub allow_unsigned_updates: bool,
     /// Resolve Nest's and Google's names to nowhere; implies the default
@@ -116,6 +117,7 @@ impl SetupInputs {
             ("external-temperature", on(self.external_temperature)),
             ("dark-theme", on(self.dark_theme)),
             ("backplate-sim", on(self.backplate_sim)),
+            ("backplate-sim-temperature", on(self.backplate_sim_temperature)),
             ("allow-unsigned-updates", on(self.allow_unsigned_updates)),
             ("block-cloud", on(self.block_cloud)),
         ];
@@ -154,6 +156,9 @@ impl SetupInputs {
         }
         let code = self.matter_code.as_deref().map(str::trim).filter(|c| !c.is_empty());
         let matter = self.matter || code.is_some();
+        if self.backplate_sim_temperature && !self.backplate_sim {
+            return Err(failure("--backplate-sim-temperature needs --backplate-sim"));
+        }
         if self.device_name.is_some() && self.mqtt.is_none() && !matter {
             return Err(failure("--device-name names the unit for --mqtt or --matter: it needs one of them"));
         }
@@ -206,6 +211,7 @@ impl SetupInputs {
             version: progress::app_version().to_string(),
             ntp_server: self.ntp_server.clone().or_else(|| self.block_cloud.then(String::new)),
             backplate_sim: self.backplate_sim,
+            backplate_sim_temperature: self.backplate_sim_temperature,
             unsigned_updates: self.allow_unsigned_updates,
             block_cloud: self.block_cloud,
             mqtt,
@@ -417,6 +423,18 @@ pub fn boot(wait_usb: Duration, expected: Option<Device>, progress: &mut dyn Pro
 #[cfg(test)]
 mod describe_tests {
     use super::*;
+
+    #[test]
+    fn sensor_simulation_is_validated_and_described() {
+        let mut inputs = SetupInputs { backplate_sim: true, ..SetupInputs::default() };
+        let options = inputs.build().unwrap();
+        assert!(options.backplate_sim && !options.backplate_sim_temperature);
+        inputs.backplate_sim_temperature = true;
+        assert!(inputs.build().unwrap().backplate_sim_temperature);
+        assert_eq!(inputs.describe(), "--backplate-sim --backplate-sim-temperature");
+        inputs.backplate_sim = false;
+        assert!(inputs.build().unwrap_err().to_string().contains("--backplate-sim"));
+    }
 
     #[test]
     fn the_device_name_is_for_mqtt_or_matter() {

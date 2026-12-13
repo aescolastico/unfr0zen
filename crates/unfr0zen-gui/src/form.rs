@@ -16,6 +16,7 @@ use crate::{spawn_dialog, WAIT_USB};
 #[derive(Default)]
 pub struct Form {
     backplate_sim: bool,
+    backplate_sim_temperature: bool,
     allow_unsigned_updates: bool,
     pub block_cloud: bool,
     ntp: Toggle,
@@ -177,6 +178,9 @@ struct Remembered {
     dark_theme: bool,
     backup_first: bool,
     backplate_sim: bool,
+    /// Older saved forms used backplate_sim for both equipment and sensors.
+    #[serde(default)]
+    backplate_sim_temperature: Option<bool>,
     allow_unsigned_updates: bool,
 }
 
@@ -216,6 +220,7 @@ impl Form {
             dark_theme: self.dark_theme,
             backup_first: self.backup_first,
             backplate_sim: self.backplate_sim,
+            backplate_sim_temperature: Some(self.backplate_sim_temperature),
             allow_unsigned_updates: self.allow_unsigned_updates,
         }
     }
@@ -252,6 +257,7 @@ impl Form {
         form.dark_theme = r.dark_theme;
         form.backup_first = r.backup_first;
         form.backplate_sim = r.backplate_sim;
+        form.backplate_sim_temperature = r.backplate_sim_temperature.unwrap_or(r.backplate_sim);
         form.allow_unsigned_updates = r.allow_unsigned_updates;
         form
     }
@@ -303,6 +309,7 @@ impl Form {
             root_password: text(&self.root_password),
             ntp_server: self.ntp.on.then(|| self.ntp.value.clone()),
             backplate_sim: self.backplate_sim,
+            backplate_sim_temperature: self.backplate_sim && self.backplate_sim_temperature,
             allow_unsigned_updates: self.allow_unsigned_updates,
             block_cloud: self.block_cloud,
             mqtt: self.mqtt.on.then(|| self.mqtt.value.trim().to_string()),
@@ -887,6 +894,15 @@ impl Form {
             crate::tr!("form.backplate_sim_hint"),
         );
         ui.add_space(4.0);
+        ui.add_enabled_ui(self.backplate_sim, |ui| {
+            crate::switch_row(
+                ui,
+                &mut self.backplate_sim_temperature,
+                crate::tr!("form.backplate_sim_temperature"),
+                crate::tr!("form.backplate_sim_temperature_hint"),
+            );
+        });
+        ui.add_space(4.0);
         crate::switch_row(
             ui,
             &mut self.allow_unsigned_updates,
@@ -1425,6 +1441,38 @@ mod tests {
         form.radio = Radio::Thread;
         form.matter.on = false;
         assert!(form.config().unwrap().options.thread.is_none());
+    }
+
+    #[test]
+    fn detached_options_keep_sensor_simulation_explicit() {
+        let mut form = Form { backplate_sim: true, ..Form::new() };
+        assert!(!form.inputs().backplate_sim_temperature);
+        form.backplate_sim_temperature = true;
+        assert!(form.inputs().backplate_sim_temperature);
+        form.matter.on = true;
+        form.backplate_sim = false;
+        assert!(!form.inputs().backplate_sim_temperature, "disabled equipment cannot simulate sensors");
+    }
+
+    #[test]
+    fn recalling_legacy_simulation_keeps_fake_sensors_but_new_choices_are_independent() {
+        let dir = std::env::temp_dir().join(format!("unfr0zen-detached-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("setup.json");
+        std::fs::write(&path, r#"{"backplate_sim": true}"#).unwrap();
+        let old = Form::recalled(&path);
+        assert!(old.backplate_sim && old.backplate_sim_temperature);
+
+        let mut form = Form { backplate_sim: true, ..Form::new() };
+        form.matter.on = true;
+        for sensors in [false, true] {
+            form.backplate_sim_temperature = sensors;
+            form.remember(&path).unwrap();
+            let restored = Form::recalled(&path);
+            assert!(restored.backplate_sim);
+            assert_eq!(restored.backplate_sim_temperature, sensors);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

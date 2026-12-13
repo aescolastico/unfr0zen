@@ -384,6 +384,9 @@ pub struct Settings {
     pub version: String,
     pub ntp_server: Option<String>,
     pub backplate_sim: bool,
+    /// Absent in older records, where backplate_sim also simulated the sensors.
+    #[serde(default)]
+    pub backplate_sim_temperature: Option<bool>,
     pub block_cloud: bool,
     pub mqtt: Option<MqttSettings>,
     pub matter: Option<MatterSettings>,
@@ -444,6 +447,7 @@ impl Settings {
             version: options.version.clone(),
             ntp_server: options.ntp_server.clone(),
             backplate_sim: options.backplate_sim,
+            backplate_sim_temperature: Some(options.backplate_sim_temperature),
             block_cloud: options.block_cloud,
             mqtt: options.mqtt.as_ref().map(|mqtt| MqttSettings {
                 url: mqtt.url.clone(),
@@ -488,6 +492,7 @@ impl Settings {
             version: self.version.clone(),
             ntp_server: self.ntp_server.clone(),
             backplate_sim: self.backplate_sim,
+            backplate_sim_temperature: self.backplate_sim_temperature.unwrap_or(self.backplate_sim),
             block_cloud: self.block_cloud,
             mqtt: self
                 .mqtt
@@ -706,6 +711,27 @@ mod tests {
         assert!(error(&[(MANIFEST, 0o644, &good), ("a", 0o644, b"a"), ("b", 0o644, b"")]).contains("not the ones"));
         assert!(error(&[(MANIFEST, 0o644, &good)]).contains("not the ones"));
         assert!(error(&[("a", 0o644, b"a")]).contains("no manifest"));
+    }
+
+    #[test]
+    fn old_simulator_records_keep_fake_sensors_and_new_records_preserve_each_choice() {
+        let (files, directories) = contents();
+        let bundle = Bundle::unpack(&pack(Device::Diamond3, "1", &files, &directories, None)).unwrap();
+        for backplate_sim in [false, true] {
+            let mut old = serde_json::to_value(Settings { backplate_sim, ..Settings::default() }).unwrap();
+            old.as_object_mut().unwrap().remove("backplate_sim_temperature");
+            let legacy: Settings = serde_json::from_value(old).unwrap();
+            let restored = legacy.options(&bundle).unwrap();
+            assert_eq!(restored.backplate_sim_temperature, backplate_sim);
+        }
+        for sensors in [false, true] {
+            let asked = Options { backplate_sim: true, backplate_sim_temperature: sensors, ..Options::default() };
+            let json = serde_json::to_vec(&Settings::new(&asked, None)).unwrap();
+            let saved: Settings = serde_json::from_slice(&json).unwrap();
+            let restored = saved.options(&bundle).unwrap();
+            assert!(restored.backplate_sim);
+            assert_eq!(restored.backplate_sim_temperature, sensors);
+        }
     }
 
     #[test]
