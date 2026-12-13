@@ -5,7 +5,8 @@
 //! Wi-Fi. A change to those alone marks only the clusters that read them,
 //! once it reaches thermostat/report.rs's step from the value last
 //! reported, and a change to nothing Matter reads marks nothing. Anything
-//! else marks everything, as before.
+//! else marks everything, as before. Setpoint and relay changes reach their
+//! thermostat and fan attributes; unused native telemetry marks nothing.
 //!
 //! A cluster outside these tables reads none of the fields in them: Humidity
 //! reads device.current_humidity, Backplate the state's backplate_temperature
@@ -18,6 +19,8 @@
 
 use std::collections::BTreeMap;
 
+use rs_matter::dm::clusters::decl::fan_control::{self, ClusterHandler as _};
+
 use rs_matter::dm::clusters::decl::bridged_device_basic_information::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::illuminance_measurement::ClusterHandler as _;
 use rs_matter::dm::clusters::decl::mode_select::ClusterHandler as _;
@@ -29,12 +32,13 @@ use rs_matter::dm::clusters::decl::thermostat::{self as thermostat_cluster, Clus
 use rs_matter::dm::{AttrChangeNotifier, AttrId, ClusterId, EndptId};
 
 use super::extras::{
-    Approach, Backplate, Battery, ExternalTemperature, Humidity, Light, Motion, APPROACH_SENSOR, BACKPLATE, BATTERY,
-    EXTERNAL_TEMPERATURE, LIGHT_SENSOR, MOTION_SENSOR,
+    Approach, Backplate, Battery, ExternalTemperature, Fan, Humidity, Light, Motion, APPROACH_SENSOR, BACKPLATE,
+    BATTERY, EXTERNAL_TEMPERATURE, FAN, LIGHT_SENSOR, MOTION_SENSOR,
 };
 use super::thermostat::Thermostat;
 use super::{Nest, THERMOSTAT};
 use crate::cloud::json::Fields;
+use crate::thermostat::bridge::{COOL_STAGES, HEAT_STAGES};
 use crate::thermostat::occupancy::light_moved;
 use crate::thermostat::report::{held, moved};
 
@@ -58,12 +62,28 @@ fn device_field(field: &str) -> Option<Vec<Path>> {
         "current_humidity" => vec![Path::Cluster(THERMOSTAT, Humidity::CLUSTER.id)],
         "backplate_temperature" => vec![],
         "battery_level" => vec![Path::Cluster(BATTERY, Battery::CLUSTER.id)],
+        "leaf" | "fan_current_speed" | "time_to_target" => vec![],
         _ => return None,
     })
 }
 
 fn local_temperature() -> Path {
     Path::Attr(THERMOSTAT, Thermostat::CLUSTER.id, thermostat_cluster::AttributeId::LocalTemperature as AttrId)
+}
+
+fn occupied_setpoints() -> Vec<Path> {
+    [thermostat_cluster::AttributeId::OccupiedCoolingSetpoint, thermostat_cluster::AttributeId::OccupiedHeatingSetpoint]
+        .into_iter()
+        .map(|a| Path::Attr(THERMOSTAT, Thermostat::CLUSTER.id, a as AttrId))
+        .collect()
+}
+
+fn running_state() -> Path {
+    Path::Attr(THERMOSTAT, Thermostat::CLUSTER.id, thermostat_cluster::AttributeId::ThermostatRunningState as AttrId)
+}
+
+fn fan_current() -> Path {
+    Path::Attr(FAN, Fan::CLUSTER.id, fan_control::AttributeId::PercentCurrent as AttrId)
 }
 
 /// What the front sensors' clusters read.
@@ -81,8 +101,15 @@ struct Sensed {
 fn state_field(field: &str) -> Option<Vec<Path>> {
     match field {
         "current_temperature" => Some(vec![local_temperature()]),
+        // Clamping and the dead band can move both reported setpoints.
+        "target" | "target_low" | "target_high" => Some(occupied_setpoints()),
+        "action" | "heat_stage_2" | "cool_stage_2" => Some(vec![running_state()]),
+        "fan_running" => Some(vec![running_state(), fan_current()]),
+        "heating" | "cooling" => Some(vec![]),
+        f if HEAT_STAGES.iter().chain(COOL_STAGES).any(|stage| stage.0 == f) => Some(vec![]),
+
         "backplate_temperature" => Some(vec![Path::Cluster(BACKPLATE, Backplate::CLUSTER.id)]),
-        "current_humidity" | "battery_level" | "battery" => Some(vec![]),
+        "current_humidity" | "battery_level" | "battery" | "leaf" | "time_to_target" => Some(vec![]),
         _ => None,
     }
 }
@@ -196,8 +223,17 @@ impl Seen {
                     }
                 }
             } else if *key == shared {
-                // Read through the state's current_temperature.
-                if differing(before, after).any(|f| f != "current_temperature") {
+                // Read through the state's temperatures, setpoints and relays.
+                if differing(before, after).any(|f| {
+                    !matches!(
+                        f,
+                        "current_temperature"
+                            | "target_temperature"
+                            | "target_temperature_low"
+                            | "target_temperature_high"
+                            | "hvac_fan_state"
+                    ) && !HEAT_STAGES.iter().chain(COOL_STAGES).any(|stage| stage.1 == f)
+                }) {
                     return Changed::All;
                 }
             } else if !key.starts_with("kryptonite.") {
@@ -279,6 +315,58 @@ mod tests {
     #[test]
     fn nothing_changed_reaches_nothing() {
         assert_eq!(base().changes(&base(), "S"), Changed::Paths(vec![]));
+    }
+
+    #[test]
+    fn dial_and_range_targets_report_only_occupied_setpoints() {
+        for (field, state) in [
+            ("target_temperature", "target"),
+            ("target_temperature_low", "target_low"),
+            ("target_temperature_high", "target_high"),
+        ] {
+            let mut before = base();
+            before.objects.get_mut("shared.S").unwrap().insert(field.into(), 20.into());
+            before.state.insert(state.into(), 20.into());
+            let mut after = before.clone();
+            after.objects.get_mut("shared.S").unwrap().insert(field.into(), 21.into());
+            after.state.insert(state.into(), 21.into());
+            assert_eq!(before.advance(after, "S"), Changed::Paths(occupied_setpoints()));
+        }
+    }
+
+    #[test]
+    fn native_dial_telemetry_does_not_expand_setpoint_reports() {
+        let mut before = base();
+        let mut after = before.clone();
+        after.objects.get_mut("shared.S").unwrap().insert("target_temperature".into(), 24.into());
+        after.state.insert("target".into(), 24.into());
+        after.objects.get_mut("device.S").unwrap().extend(fields! {
+            "leaf" => false, "fan_current_speed" => 0, "time_to_target" => 1_800_000_000
+        });
+        after.state.extend(fields! {"leaf" => false, "time_to_target" => "2027-01-15T08:00:00Z"});
+        assert_eq!(before.advance(after.clone(), "S"), Changed::Paths(occupied_setpoints()));
+        after.objects.get_mut("device.S").unwrap().insert("time_to_target".into(), 1_800_000_060.into());
+        after.state.insert("time_to_target".into(), "2027-01-15T08:01:00Z".into());
+        assert_eq!(before.advance(after, "S"), Changed::Paths(vec![]));
+    }
+
+    #[test]
+    fn relay_changes_report_only_running_state_and_fan_current() {
+        for field in HEAT_STAGES.iter().chain(COOL_STAGES).map(|stage| stage.1).chain(["hvac_fan_state"]) {
+            let mut before = base();
+            before.objects.get_mut("shared.S").unwrap().insert("target_temperature_type".into(), "heat".into());
+            before.state = crate::thermostat::bridge::state(&before.objects["device.S"], &before.objects["shared.S"]);
+            let mut after = before.clone();
+            after.objects.get_mut("shared.S").unwrap().insert(field.into(), true.into());
+            after.state = crate::thermostat::bridge::state(&after.objects["device.S"], &after.objects["shared.S"]);
+            let changed = before.advance(after, "S");
+            let mut expected = vec![running_state()];
+            if field == "hvac_fan_state" {
+                expected.push(fan_current());
+            }
+            expected.sort();
+            assert_eq!(changed, Changed::Paths(expected), "{field}");
+        }
     }
 
     #[test]
@@ -395,7 +483,7 @@ mod tests {
         assert_eq!(base().changes(&now, "S"), Changed::All, "a state field derived from a reading");
         let mut now = base();
         now.objects.get_mut("device.S").unwrap().remove("current_humidity");
-        now.objects.get_mut("shared.S").unwrap().insert("target_temperature".into(), 21.into());
+        now.objects.get_mut("shared.S").unwrap().insert("target_temperature_type".into(), "cool".into());
         assert_eq!(base().changes(&now, "S"), Changed::All, "another shared field");
         let mut now = base();
         now.objects.insert("schedule.S".into(), fields! {"days" => 1});
@@ -426,6 +514,9 @@ mod tests {
             ("\"current_temperature\"", "impl ClusterHandler for Thermostat<'_>"),
             // The state's copy of battery_level: read by no cluster.
             ("\"battery\"", "no cluster"),
+            ("\"leaf\"", "no cluster"),
+            ("\"fan_current_speed\"", "no cluster"),
+            ("\"time_to_target\"", "no cluster"),
             ("external_reading()", "impl mode_select::ClusterHandler for ExternalTemperature"),
         ];
         for (needle, reader) in readers {
