@@ -35,6 +35,7 @@ const FLAGS: &[(&str, Kind, &str, &str)] = &[
     ("matter-passcode", Kind::Text, "20202021", "Matter setup passcode"),
     ("matter-store", Kind::Text, "/media/data/nestlocal-matter", "where the Matter commissioning is kept"),
     ("matter-thread", Kind::Bool, "false", "Matter Thread network commissioning through the onboard radio"),
+    ("matter-thermostat-only", Kind::Bool, "false", "expose only the main Matter thermostat, without the additional sensor and control devices (needs -matter or -matter-thread)"),
     ("zigbee", Kind::Bool, "false", "join a Zigbee network as a thermostat, through the unit's radio (zigbee/)"),
     ("zigbee-store", Kind::Text, "/media/data/nestlocal-zigbee.json", "where the Zigbee network is kept"),
     ("mqtt", Kind::Text, "", "MQTT broker, empty for none"),
@@ -80,6 +81,7 @@ pub struct Config {
     pub matter_passcode: u32,
     pub matter_store: String,
     pub matter_thread: bool,
+    pub matter_thermostat_only: bool,
     pub zigbee: bool,
     pub zigbee_store: String,
     pub mqtt: String,
@@ -218,6 +220,9 @@ pub fn parse(args: &[String]) -> Result<Config, Option<String>> {
     let get = |name: &str| values.iter().find(|(n, _)| *n == name).unwrap().1.clone();
     let flag = |name: &str| parse_bool(&get(name)).unwrap_or(false);
     let duration = |name: &str| parse_duration(&get(name)).unwrap();
+    if flag("matter-thermostat-only") && !(flag("matter") || flag("matter-thread")) {
+        return Err(Some("-matter-thermostat-only requires -matter or -matter-thread".into()));
+    }
     if flag("matter-thread") && (flag("zigbee") || get("wake-iface").is_empty()) {
         return Err(Some(
             "-matter-thread requires exclusive radio access (-zigbee=false) and a nonempty -wake-iface".into(),
@@ -262,6 +267,7 @@ pub fn parse(args: &[String]) -> Result<Config, Option<String>> {
         matter_passcode,
         matter_store: get("matter-store"),
         matter_thread: flag("matter-thread"),
+        matter_thermostat_only: flag("matter-thermostat-only"),
         zigbee: flag("zigbee"),
         zigbee_store: get("zigbee-store"),
         mqtt: get("mqtt"),
@@ -362,6 +368,22 @@ mod tests {
         assert_eq!((c.matter_passcode, c.matter_discriminator), (20202021, 3840));
         assert!(parse(&args("-matter-passcode 12345678")).is_err());
         assert!(parse(&args("-matter-discriminator 4096")).is_err());
+    }
+
+    #[test]
+    fn matter_thermostat_only_is_opt_in_on_either_transport() {
+        for transport in ["-matter", "-matter-thread"] {
+            assert!(!parse(&args(transport)).ok().unwrap().matter_thermostat_only);
+            let config = parse(&args(&format!("{transport} -matter-thermostat-only"))).ok().unwrap();
+            assert!(config.matter && config.matter_thermostat_only);
+            assert!(
+                !parse(&args(&format!("{transport} -matter-thermostat-only=false")))
+                    .ok()
+                    .unwrap()
+                    .matter_thermostat_only
+            );
+        }
+        assert!(parse(&args("-matter-thermostat-only")).is_err());
     }
 
     #[test]

@@ -387,6 +387,8 @@ pub struct Settings {
     pub block_cloud: bool,
     pub mqtt: Option<MqttSettings>,
     pub matter: Option<MatterSettings>,
+    #[serde(default)]
+    pub matter_thermostat_only: bool,
     pub thread: bool,
     pub zigbee: bool,
     pub wwn_boiler: bool,
@@ -454,6 +456,7 @@ impl Settings {
                 entity_root: mqtt.entity_root.clone(),
             }),
             matter: options.matter.map(|m| MatterSettings { passcode: m.passcode, discriminator: m.discriminator }),
+            matter_thermostat_only: options.matter_thermostat_only,
             thread: options.thread.is_some(),
             zigbee: options.zigbee,
             wwn_boiler: options.wwn_boiler,
@@ -504,6 +507,7 @@ impl Settings {
                 })
                 .transpose()?,
             matter,
+            matter_thermostat_only: self.matter_thermostat_only,
             wake_filter: if matter.is_some() || self.ssh {
                 bundle.take(WAKE_FILTER).map_or_else(|| device(format!("bundle: no {WAKE_FILTER}")), Ok)?
             } else {
@@ -827,5 +831,16 @@ mod tests {
         assert!(!settings.wants("overlays/thread/nestlabs/sbin/ot-daemon"));
         assert!(!settings.wants("overlays/ssh/usr/sbin/dropbearmulti"));
         assert!(settings.wants("overlays/theme/x"), "themes come with every setup that installs nestlocal");
+    }
+    #[test]
+    fn thermostat_only_is_saved_and_defaults_to_false_for_old_records() {
+        let (files, directories) = contents();
+        let bundle = Bundle::unpack(&pack(Device::Diamond3, "1", &files, &directories, None)).unwrap();
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.matter_thermostat_only);
+        let asked = Options { matter_thermostat_only: true, ..Options::default() };
+        let saved = serde_json::to_vec(&Settings::new(&asked, None)).unwrap();
+        let restored: Settings = serde_json::from_slice(&saved).unwrap();
+        assert!(restored.options(&bundle).unwrap().matter_thermostat_only);
     }
 }

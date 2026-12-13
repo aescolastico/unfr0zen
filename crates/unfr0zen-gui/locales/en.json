@@ -139,6 +139,8 @@
   "form.matter.pairing_code": "Pairing code",
   "form.matter.pairing_code_hint": "The pairing code to enter in your Matter controller when adding the thermostat",
   "form.matter.sensor_warning": "Matter takes over Bluetooth and Nest Temperature Sensors stop reporting temperatures.",
+  "form.matter.additional_devices": "Additional Matter devices",
+  "form.matter.additional_devices_hint": "Expose Home, Away, Hold, schedules, sensors and other extra devices. Off exposes only the thermostat and its standard controls. Changing this after pairing may require adding the thermostat again in your controller.",
   "form.matter.thread": "Thread",
   "form.matter.thread_disabled_hint": "Enable Matter to use Thread",
   "form.matter.thread_hint": "Add Thread to Matter",

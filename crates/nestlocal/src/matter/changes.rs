@@ -260,13 +260,20 @@ fn differing<'a>(before: &'a Fields, after: &'a Fields) -> impl Iterator<Item = 
     after.keys().filter(changed).chain(gone).map(String::as_str)
 }
 
-/// Tells the subscriptions what changed.
-pub fn notify(notifier: &impl AttrChangeNotifier, changed: &Changed) {
+/// Tells the subscriptions what changed, using the endpoints that are served.
+pub fn notify(notifier: &impl AttrChangeNotifier, changed: &Changed, thermostat_only: bool) {
     match changed {
         Changed::All => notifier.notify_all_changed(),
         Changed::Paths(paths) => {
             for path in paths {
-                match *path {
+                let path = match (*path, thermostat_only) {
+                    (Path::Attr(BATTERY, c, a), true) => Path::Attr(0, c, a),
+                    (Path::Cluster(BATTERY, c), true) => Path::Cluster(0, c),
+                    (Path::Attr(FAN, c, a), true) if c == Fan::CLUSTER.id => Path::Attr(THERMOSTAT, c, a),
+                    (Path::Attr(e, _, _) | Path::Cluster(e, _), true) if e != 0 && e != THERMOSTAT => continue,
+                    (path, _) => path,
+                };
+                match path {
                     Path::Attr(e, c, a) => notifier.notify_attr_changed(e, c, a),
                     Path::Cluster(e, c) => notifier.notify_cluster_changed(e, c),
                 }
@@ -279,6 +286,28 @@ pub fn notify(notifier: &impl AttrChangeNotifier, changed: &Changed) {
 mod tests {
     use super::*;
     use crate::fields;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct Notified {
+        paths: RefCell<Vec<Path>>,
+        all: Cell<usize>,
+    }
+
+    impl AttrChangeNotifier for Notified {
+        fn notify_attr_changed(&self, e: EndptId, c: ClusterId, a: AttrId) {
+            self.paths.borrow_mut().push(Path::Attr(e, c, a));
+        }
+        fn notify_cluster_changed(&self, e: EndptId, c: ClusterId) {
+            self.paths.borrow_mut().push(Path::Cluster(e, c));
+        }
+        fn notify_endpoint_changed(&self, _: EndptId) {
+            panic!("readings must identify the affected cluster or attribute");
+        }
+        fn notify_all_changed(&self) {
+            self.all.set(self.all.get() + 1);
+        }
+    }
 
     fn seen(dev: Fields, sh: Fields, state: Fields) -> Seen {
         let mut objects = BTreeMap::new();
@@ -530,6 +559,95 @@ mod tests {
                         "{needle} read in matter/{file}.rs outside the cluster changes.rs gives it"
                     );
                 }
+            }
+        }
+    }
+    #[test]
+    fn thermostat_only_readings_reach_root_battery_without_hidden_endpoints() {
+        let mut seen = base();
+        let mut now = seen.clone();
+        let dev = now.objects.get_mut("device.S").unwrap();
+        dev.insert("battery_level".into(), 3.8.into());
+        dev.insert("current_humidity".into(), 45.into());
+        dev.insert("backplate_temperature".into(), 23.0.into());
+        now.objects.get_mut("shared.S").unwrap().insert("current_temperature".into(), 22.0.into());
+        now.state.insert("current_temperature".into(), 22.0.into());
+        now.state.insert("backplate_temperature".into(), 23.0.into());
+        now.external = Some(24.0);
+        let changed = seen.advance(now, "S");
+
+        let notified = Notified::default();
+        notify(&notified, &changed, true);
+        let mut actual = notified.paths.into_inner();
+        actual.sort();
+        let mut expected = vec![
+            local_temperature(),
+            Path::Cluster(0, Battery::CLUSTER.id),
+            Path::Cluster(THERMOSTAT, Humidity::CLUSTER.id),
+        ];
+        expected.sort();
+        assert_eq!(actual, expected);
+        assert_eq!(notified.all.get(), 0);
+
+        let full = Notified::default();
+        notify(&full, &changed, false);
+        let paths = full.paths.into_inner();
+        for path in [
+            local_temperature(),
+            Path::Cluster(BATTERY, Battery::CLUSTER.id),
+            Path::Cluster(BACKPLATE, Backplate::CLUSTER.id),
+            Path::Cluster(EXTERNAL_TEMPERATURE, ExternalTemperature::CLUSTER.id),
+            Path::Cluster(THERMOSTAT, Humidity::CLUSTER.id),
+        ] {
+            assert!(paths.contains(&path), "missing {path:?}");
+        }
+        assert_eq!(full.all.get(), 0);
+    }
+
+    #[test]
+    fn control_changes_still_notify_all_served_clusters_including_the_integrated_fan() {
+        for (field, value) in [
+            ("target_temperature", serde_json::json!(21)),
+            ("fan_timer_timeout", serde_json::json!(1234)),
+            ("fan_schedule_enabled", serde_json::json!(true)),
+        ] {
+            let mut seen = base();
+            let mut now = seen.clone();
+            now.objects.get_mut("device.S").unwrap().insert(field.into(), value);
+            let notified = Notified::default();
+            notify(&notified, &seen.advance(now, "S"), true);
+            assert_eq!(notified.all.get(), 1, "{field} must reach every served cluster");
+            assert!(notified.paths.into_inner().is_empty());
+        }
+    }
+
+    #[test]
+    fn relay_changes_report_running_state_and_fan_current_on_the_served_endpoint() {
+        for field in HEAT_STAGES.iter().chain(COOL_STAGES).map(|stage| stage.1).chain(["hvac_fan_state"]) {
+            let mut before = base();
+            before.objects.get_mut("shared.S").unwrap().insert("target_temperature_type".into(), "heat".into());
+            before.state = crate::thermostat::bridge::state(&before.objects["device.S"], &before.objects["shared.S"]);
+            let mut after = before.clone();
+            after.objects.get_mut("shared.S").unwrap().insert(field.into(), true.into());
+            after.state = crate::thermostat::bridge::state(&after.objects["device.S"], &after.objects["shared.S"]);
+            let changed = before.advance(after, "S");
+            for thermostat_only in [false, true] {
+                let notified = Notified::default();
+                notify(&notified, &changed, thermostat_only);
+                let mut expected = vec![running_state()];
+                if field == "hvac_fan_state" {
+                    let endpoint = if thermostat_only { THERMOSTAT } else { FAN };
+                    expected.push(Path::Attr(
+                        endpoint,
+                        Fan::CLUSTER.id,
+                        fan_control::AttributeId::PercentCurrent as AttrId,
+                    ));
+                }
+                expected.sort();
+                let mut actual = notified.paths.into_inner();
+                actual.sort();
+                assert_eq!(actual, expected, "{field}, thermostat_only={thermostat_only}");
+                assert_eq!(notified.all.get(), 0);
             }
         }
     }

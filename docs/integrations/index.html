@@ -148,6 +148,7 @@ data:
                     </tbody>
                 </table>
             </div>
+            <p><b>Additional Matter devices</b> is on by default. Turn it off, or pass <code>--matter-thermostat-only</code>, to expose just the main thermostat and Matter's required root endpoint. Temperature, humidity, mode, setpoints, Eco, the standard schedule and hold attributes, and the thermostat's display-unit and lock controls remain. With a fan, standard fan control is included on the thermostat: On or High starts the configured fan timer, and Off cancels that manual run; heating or cooling can still run the fan. Battery percentage, voltage, charge state and low-battery status remain available through Matter's standard Power Source cluster on the root endpoint, without a separate battery endpoint. Your home app decides whether to display the fan controls and battery information. Separate devices such as Home/Away Assist, Auto-Schedule, Hold, fan, fan timer and schedule controls, backplate temperature, external-temperature selectors and hot water are omitted. This changes which controls Matter exposes; it does not disable their underlying thermostat settings or change MQTT or Zigbee.</p>
             <p>Works alone or beside MQTT; needs Wi-Fi. The device name, shared with MQTT, is the name controllers show: Matter's node label, at most 32 bytes, <code>&lt;serial&gt;</code> standing for the serial. An install that gives a new one sets it; a name changed in the controller stays until then.</p>
             <h3>Pairing</h3>
             <p>Pairing code <code>0347-100-5534</code>, or one of your own with a valid check digit; <code>--matter-code</code> turns on Matter. Only the thermostat opens pairing: <b>Settings → Matter → Enable pairing</b> shows the QR and code and keeps the window open for 10 minutes, the unit awake meanwhile; <b>Cancel</b> closes it. The page then shows the outcome: <b>Paired</b>, <b>Pairing failed</b>, <b>Pairing timed out</b> or <b>Pairing cancelled</b>. A paired unit asks first: <b>Enable pairing → Forget and pair</b> (below).</p>
@@ -205,6 +206,7 @@ data:
                     <thead><tr><th>App</th><th>CLI</th></tr></thead>
                     <tbody>
                         <tr><td data-label="App"><b>Thread</b>, under Set up → Integrations → Onboard radio (requires Matter)</td><td data-label="CLI"><code>--matter-thread</code></td></tr>
+                        <tr><td data-label="App">Additional Matter devices, turned off</td><td data-label="CLI"><code>--matter-thermostat-only</code></td></tr>
                     </tbody>
                 </table>
             </div>

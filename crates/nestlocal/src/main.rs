@@ -429,6 +429,7 @@ async fn run(config: flags::Config) {
             discriminator: config.matter_discriminator,
             storage: config.matter_store.clone().into(),
             thread: config.matter_thread,
+            thermostat_only: config.matter_thermostat_only,
         };
         matter::start(settings, bridge);
     }

@@ -49,6 +49,8 @@ pub struct SetupInputs {
     pub matter: bool,
     /// Enable the onboard Thread transport for Matter.
     pub matter_thread: bool,
+    /// Expose the thermostat without additional Matter endpoint devices.
+    pub matter_thermostat_only: bool,
     /// The Matter pairing code to enter on the phone, as typed;
     /// DEFAULT_MATTER_CODE when not given.
     pub matter_code: Option<String>,
@@ -110,6 +112,7 @@ impl SetupInputs {
             ("device-name", self.device_name.as_ref().map(|name| format!("{name:?}"))),
             ("matter-code", secret(&self.matter_code)),
             ("matter-thread", on(self.matter_thread)),
+            ("matter-thermostat-only", on(self.matter_thermostat_only)),
             ("zigbee", on(self.zigbee)),
             ("wwn-boiler", on(self.wwn_boiler)),
             ("doom", on(self.doom)),
@@ -154,6 +157,9 @@ impl SetupInputs {
         }
         let code = self.matter_code.as_deref().map(str::trim).filter(|c| !c.is_empty());
         let matter = self.matter || code.is_some();
+        if self.matter_thermostat_only && !matter {
+            return Err(failure("--matter-thermostat-only needs --matter"));
+        }
         if self.device_name.is_some() && self.mqtt.is_none() && !matter {
             return Err(failure("--device-name names the unit for --mqtt or --matter: it needs one of them"));
         }
@@ -212,6 +218,7 @@ impl SetupInputs {
             matter: matter
                 .then(|| Matter::from_pairing_code(code.unwrap_or(nestlocal::DEFAULT_MATTER_CODE)))
                 .transpose()?,
+            matter_thermostat_only: self.matter_thermostat_only,
             device_name: self.device_name.clone(),
             wake_filter: if matter || self.ssh { assets::WAKE_FILTER.to_vec() } else { Vec::new() },
             local_cloud: assets::LOCAL_CLOUD.to_vec(),
@@ -509,5 +516,16 @@ mod describe_tests {
         assert_eq!(SetupInputs::default().describe(), "no options");
         assert_eq!(mask_url("broker.lan:1883"), "broker.lan:1883");
         assert_eq!(mask_url("mqtt://u@host/path@x"), "mqtt://***@host/path@x");
+    }
+    #[test]
+    fn thermostat_only_options_are_validated_and_described() {
+        let mut inputs = SetupInputs { matter_thermostat_only: true, ..SetupInputs::default() };
+        assert!(inputs.build().unwrap_err().to_string().contains("--matter"));
+        inputs.matter = true;
+        assert!(inputs.build().unwrap().matter_thermostat_only);
+        assert_eq!(inputs.describe(), "--matter --matter-thermostat-only");
+        inputs.matter = false;
+        inputs.matter_code = Some(nestlocal::DEFAULT_MATTER_CODE.into());
+        assert!(inputs.build().unwrap().matter_thermostat_only, "a pairing code also enables Matter");
     }
 }

@@ -109,6 +109,8 @@ pub struct Settings {
     pub storage: PathBuf,
     /// Enables Thread network commissioning and SRP alongside Wi-Fi discovery.
     pub thread: bool,
+    /// Serves the root and main thermostat only, without additional endpoint devices.
+    pub thermostat_only: bool,
 }
 
 /// A passcode Matter accepts: 1 to 99999998, none of the trivial ones.
@@ -418,18 +420,21 @@ struct Shape {
 
 impl Shape {
     /// The endpoints it builds.
-    fn endpoints(&self, thread: bool, external: bool) -> Vec<u16> {
-        let all = endpoints_for(self, thread, external);
+    fn endpoints(&self, thread: bool, external: bool, thermostat_only: bool) -> Vec<u16> {
+        let all = endpoints_for(self, thread, external, thermostat_only);
         all.iter().map(|e| e.id).collect()
     }
 
     /// Keep served endpoints until restart so controllers retain the thermostat's entities.
-    fn grows_into(&self, now: &Shape, thread: bool, external: bool) -> bool {
+    fn grows_into(&self, now: &Shape, thread: bool, external: bool, thermostat_only: bool) -> bool {
+        if thermostat_only {
+            return self.equipment != now.equipment || self.has_fan != now.has_fan;
+        }
         if self == now {
             return false;
         }
-        let served = self.endpoints(thread, external);
-        let next = now.endpoints(thread, external);
+        let served = self.endpoints(thread, external, thermostat_only);
+        let next = now.endpoints(thread, external, thermostat_only);
         served.iter().all(|e| next.contains(e))
     }
 
@@ -480,13 +485,22 @@ fn note_shape<S: rs_matter::persist::KvBlobStoreAccess>(
     network: &str,
     shape: &Shape,
     endpoints: &[u16],
+    thermostat_only: bool,
 ) -> bool {
     let path = storage.join(SHAPE_FILE);
-    let mut now = format!("{network} {shape:?} {endpoints:?}");
+    let mut now = if thermostat_only {
+        // Changes to hidden devices do not change the node's descriptors.
+        format!(
+            "{network} Thermostat {{ equipment: {:?}, has_fan: {}, power_source: 0 }} {endpoints:?}",
+            shape.equipment, shape.has_fan
+        )
+    } else {
+        format!("{network} {shape:?} {endpoints:?}")
+    };
     // The theme endpoint also advertises the deployment clusters (2: with the
     // Unit Testing mailbox). Whenever they change, a node already serving
     // theme selection needs controllers to inspect it again.
-    if shape.themes {
+    if shape.themes && !thermostat_only {
         now.push_str(" theme-deployment:2");
     }
     if std::fs::read_to_string(&path).is_ok_and(|before| before == now) {
@@ -610,7 +624,8 @@ fn run_network<C: NetworkController>(
     let ota = ota::Ota::new();
     // A controller can remove every entity when an endpoint disappears. Preserve a
     // configured boiler's previously served descriptors while fresh telemetry arrives.
-    let previous = if !settings.thread && nest.bridge.opentherm.configured_for_opentherm() {
+    let previous = if !settings.thermostat_only && !settings.thread && nest.bridge.opentherm.configured_for_opentherm()
+    {
         std::fs::read_to_string(settings.storage.join(SHAPE_FILE))
             .ok()
             .and_then(|s| serde_json::from_str::<Vec<u16>>(s.rsplit_once("} ")?.1).ok())
@@ -622,10 +637,18 @@ fn run_network<C: NetworkController>(
     let shape = current_shape();
     let external = nest.bridge.sensor.get().is_some();
     let network = if settings.thread { "thread" } else { "wifi" };
-    if note_shape(&matter, &kv, &settings.storage, network, &shape, &shape.endpoints(settings.thread, external)) {
+    if note_shape(
+        &matter,
+        &kv,
+        &settings.storage,
+        network,
+        &shape,
+        &shape.endpoints(settings.thread, external, settings.thermostat_only),
+        settings.thermostat_only,
+    ) {
         logf!("matter: the node's endpoints changed; configuration version bumped");
     }
-    let endpoints = endpoints_for(&shape, settings.thread, external);
+    let endpoints = endpoints_for(&shape, settings.thread, external, settings.thermostat_only);
     let node = Node { endpoints: &endpoints };
     let im = InteractionModel::new(
         &matter,
@@ -692,12 +715,12 @@ fn run_network<C: NetworkController>(
     let mut report = pin!(async {
         let mut seen = changes::Seen::of(&nest);
         loop {
-            if shape.hot_water {
+            if shape.hot_water && !settings.thermostat_only {
                 if let Err(e) = water_heater::report_boost(&im, &nest, &mut boosting) {
                     logf!("matter: hot water boost event: {e:?}");
                 }
             }
-            let step = bridge::hot_water_boost_step(&nest.view().dev);
+            let step = if settings.thermostat_only { None } else { bridge::hot_water_boost_step(&nest.view().dev) };
             let stepped = async {
                 match step {
                     // On the clock that counts the time the unit sleeps (timer.rs).
@@ -716,13 +739,15 @@ fn run_network<C: NetworkController>(
                     Either3::Second(Ok(())) => Some(true),
                     Either3::Third(()) => None,
                 };
-            if valued.is_some() && shape.grows_into(&current_shape(), settings.thread, external) {
+            if valued.is_some()
+                && shape.grows_into(&current_shape(), settings.thread, external, settings.thermostat_only)
+            {
                 reshaped.set(true);
                 break;
             }
             let now = changes::Seen::of(&nest);
             if valued == Some(true) {
-                changes::notify(&im, &seen.advance(now, &nest.bridge.serial));
+                changes::notify(&im, &seen.advance(now, &nest.bridge.serial), settings.thermostat_only);
             } else {
                 im.notify_all_changed();
                 seen = now;
@@ -900,31 +925,46 @@ const DEV_TYPE_ON_OFF_PLUG_IN_UNIT: DeviceType = DeviceType { dtype: 0x010A, dre
 /// The OTA Software Update Provider cluster, which the requestor is a client of.
 const OTA_PROVIDER: u32 = 0x0029;
 
-/// The root endpoint, on the WiFi nlclient joined (wifi.rs); an OTA requestor.
-const ROOT: Endpoint<'static> = Endpoint::new_with_clients(
-    endpoints::ROOT_ENDPOINT_ID,
-    devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR),
-    clusters!(wifi; OtaRequestorHandler::CLUSTER),
-    &[OTA_PROVIDER],
-);
-const THREAD_ROOT: Endpoint<'static> = Endpoint::new_with_clients(
-    endpoints::ROOT_ENDPOINT_ID,
-    devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR),
-    clusters!(sys;
-        OtaRequestorHandler::CLUSTER,
-        rs_matter::dm::clusters::net_comm::cluster(NetworkType::Thread),
-        rs_matter::dm::clusters::thread_diag::FULL_CLUSTER
-            .with_features(rs_matter::dm::clusters::thread_diag::Feature::MAC_COUNTS.bits())
-            .with_attrs(|attr, _, _| !attr.quality.contains(rs_matter::dm::Quality::OPTIONAL)
-                || (22..=55).contains(&attr.id))
-            .with_cmds(rs_matter::with!()),
-    ),
-    &[OTA_PROVIDER],
-);
+/// The root services, with battery diagnostics here when there is no separate power-source endpoint.
+const fn root_endpoint(thread: bool, battery: bool) -> Endpoint<'static> {
+    const THREAD_DIAGNOSTICS: rs_matter::dm::Cluster<'static> = rs_matter::dm::clusters::thread_diag::FULL_CLUSTER
+        .with_features(rs_matter::dm::clusters::thread_diag::Feature::MAC_COUNTS.bits())
+        .with_attrs(|attr, _, _| {
+            !attr.quality.contains(rs_matter::dm::Quality::OPTIONAL) || (22..=55).contains(&attr.id)
+        })
+        .with_cmds(rs_matter::with!());
+    Endpoint::new_with_clients(
+        endpoints::ROOT_ENDPOINT_ID,
+        if battery {
+            devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR, DEV_TYPE_POWER_SOURCE)
+        } else {
+            devices!(DEV_TYPE_ROOT_NODE, DEV_TYPE_OTA_REQUESTOR)
+        },
+        match (thread, battery) {
+            (false, false) => const { clusters!(wifi; OtaRequestorHandler::CLUSTER) },
+            (false, true) => const { clusters!(wifi; OtaRequestorHandler::CLUSTER, Battery::CLUSTER) },
+            (true, false) => {
+                const {
+                    clusters!(sys;
+                        OtaRequestorHandler::CLUSTER, rs_matter::dm::clusters::net_comm::cluster(NetworkType::Thread), THREAD_DIAGNOSTICS
+                    )
+                }
+            }
+            (true, true) => {
+                const {
+                    clusters!(sys;
+                        OtaRequestorHandler::CLUSTER, rs_matter::dm::clusters::net_comm::cluster(NetworkType::Thread), THREAD_DIAGNOSTICS, Battery::CLUSTER
+                    )
+                }
+            }
+        },
+        &[OTA_PROVIDER],
+    )
+}
 
 /// The thermostat endpoint, with the features of what the equipment does.
 macro_rules! thermostat_endpoint {
-    ($equipment:expr) => {
+    ($equipment:expr $(, $extra:expr)*) => {
         Endpoint::new(
             THERMOSTAT,
             devices!(DEV_TYPE_THERMOSTAT),
@@ -934,6 +974,7 @@ macro_rules! thermostat_endpoint {
                 $equipment.cluster(),
                 Humidity::CLUSTER,
                 Display::CLUSTER
+                $(, $extra)*
             ),
         )
     };
@@ -941,18 +982,29 @@ macro_rules! thermostat_endpoint {
 const HEATING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Heat);
 const COOLING_THERMOSTAT: Endpoint<'static> = thermostat_endpoint!(Equipment::Cool);
 const THERMOSTAT_ENDPOINT: Endpoint<'static> = thermostat_endpoint!(Equipment::Both);
+const HEATING_THERMOSTAT_WITH_FAN: Endpoint<'static> = thermostat_endpoint!(Equipment::Heat, Fan::CLUSTER);
+const COOLING_THERMOSTAT_WITH_FAN: Endpoint<'static> = thermostat_endpoint!(Equipment::Cool, Fan::CLUSTER);
+const THERMOSTAT_WITH_FAN: Endpoint<'static> = thermostat_endpoint!(Equipment::Both, Fan::CLUSTER);
 
 /// The node's endpoints, ascending.
-fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'static>> {
+fn endpoints_for(shape: &Shape, thread: bool, external: bool, thermostat_only: bool) -> Vec<Endpoint<'static>> {
     let Shape { has_fan, equipment, hot_water, switches, themes, paired, heat_pump, boiler, sensors } = shape;
     use extras::{BACKPLATE, BATTERY, EXTERNAL_TEMPERATURE, FAN, FAN_SCHEDULE, FAN_TIMER, TEMPERATURE_SOURCE};
     let mut endpoints = vec![
-        if thread { THREAD_ROOT } else { ROOT },
-        match equipment {
-            Equipment::Heat => HEATING_THERMOSTAT,
-            Equipment::Cool => COOLING_THERMOSTAT,
-            Equipment::Both => THERMOSTAT_ENDPOINT,
+        root_endpoint(thread, thermostat_only),
+        match (equipment, thermostat_only && *has_fan) {
+            (Equipment::Heat, false) => HEATING_THERMOSTAT,
+            (Equipment::Cool, false) => COOLING_THERMOSTAT,
+            (Equipment::Both, false) => THERMOSTAT_ENDPOINT,
+            (Equipment::Heat, true) => HEATING_THERMOSTAT_WITH_FAN,
+            (Equipment::Cool, true) => COOLING_THERMOSTAT_WITH_FAN,
+            (Equipment::Both, true) => THERMOSTAT_WITH_FAN,
         },
+    ];
+    if thermostat_only {
+        return endpoints;
+    }
+    endpoints.extend([
         Endpoint::new(
             BACKPLATE,
             devices!(DEV_TYPE_TEMPERATURE_SENSOR),
@@ -963,7 +1015,7 @@ fn endpoints_for(shape: &Shape, thread: bool, external: bool) -> Vec<Endpoint<'s
             devices!(DEV_TYPE_POWER_SOURCE),
             clusters!(desc::DescHandler::CLUSTER, Battery::CLUSTER, Labels::CLUSTER),
         ),
-    ];
+    ]);
     if *has_fan {
         endpoints.push(Endpoint::new(
             FAN,
@@ -1299,14 +1351,14 @@ fn data_model<'a>(
                 Async(boiler::Boiler { dataver: Dataver::new_rand(&mut rand), watch: nest.bridge.opentherm.clone() }),
             )
             .chain(
-                |e, c| e == BATTERY && c == Battery::CLUSTER.id,
+                |e, c| matches!(e, endpoints::ROOT_ENDPOINT_ID | BATTERY) && c == Battery::CLUSTER.id,
                 Async(power_source::HandlerAdaptor(Battery {
                     dataver: Dataver::new_rand(&mut rand),
                     nest: nest.clone(),
                 })),
             )
             .chain(
-                |e, c| e == FAN && c == Fan::CLUSTER.id,
+                |e, c| matches!(e, THERMOSTAT | FAN) && c == Fan::CLUSTER.id,
                 Async(fan_control::HandlerAdaptor(Fan { dataver: Dataver::new_rand(&mut rand), nest: nest.clone() })),
             )
             .chain(
@@ -1669,6 +1721,7 @@ mod tests {
     pub(super) struct Ctx {
         attr: AttrDetails,
         cmd: CmdDetails,
+        endpoints: &'static [Endpoint<'static>],
     }
 
     /// A context for a peer on another fabric.
@@ -1695,6 +1748,7 @@ mod tests {
                 cluster_status: rs_matter::utils::sync::blocking::Mutex::new(core::cell::Cell::new(None)),
             },
             cmd: CmdDetails::new(endpoint, 0, 0, 1, false, None),
+            endpoints: &[],
         }
     }
 
@@ -1752,7 +1806,7 @@ mod tests {
             unreachable!() as &rs_matter::persist::MatterKvBlobStoreAccess<'static, DirKvBlobStore>
         }
         fn metadata(&self) -> impl Metadata + '_ {
-            Node { endpoints: &[] }
+            Node::new(self.endpoints)
         }
         fn handler(&self) -> impl rs_matter::dm::AsyncHandler + '_ {
             EmptyHandler
@@ -1812,7 +1866,7 @@ mod tests {
             Some(self.attr.endpoint_id)
         }
         fn cluster(&self) -> Option<ClusterId> {
-            None
+            Some(self.attr.cluster_id)
         }
     }
 
@@ -1849,16 +1903,19 @@ mod tests {
 
     #[test]
     fn thread_root_advertises_thread_network_commissioning() {
-        let network = THREAD_ROOT.clusters.iter().find(|cluster| cluster.id == 0x31).unwrap();
-        assert_eq!(network.feature_map & 7, 2);
-        assert!(THREAD_ROOT.clusters.iter().any(|cluster| cluster.id == 0x35));
-        let diagnostics = THREAD_ROOT.clusters.iter().find(|cluster| cluster.id == 0x35).unwrap();
-        assert_eq!(diagnostics.feature_map, rs_matter::dm::clusters::thread_diag::Feature::MAC_COUNTS.bits());
-        let counter = diagnostics.attributes.iter().find(|attr| attr.id == 22).unwrap();
-        assert!((diagnostics.with_attrs)(counter, diagnostics.revision, diagnostics.feature_map));
-        assert!(!THREAD_ROOT.clusters.iter().any(|cluster| cluster.id == 0x37));
-        assert_eq!(ROOT.clusters.iter().find(|cluster| cluster.id == 0x31).unwrap().feature_map & 7, 1);
-        assert!(ROOT.clusters.iter().any(|cluster| cluster.id == 0x36), "WiFi diagnostics");
+        for battery in [false, true] {
+            let thread = root_endpoint(true, battery);
+            let network = thread.clusters.iter().find(|cluster| cluster.id == 0x31).unwrap();
+            assert_eq!(network.feature_map & 7, 2);
+            let diagnostics = thread.clusters.iter().find(|cluster| cluster.id == 0x35).unwrap();
+            assert_eq!(diagnostics.feature_map, rs_matter::dm::clusters::thread_diag::Feature::MAC_COUNTS.bits());
+            let counter = diagnostics.attributes.iter().find(|attr| attr.id == 22).unwrap();
+            assert!((diagnostics.with_attrs)(counter, diagnostics.revision, diagnostics.feature_map));
+            assert!(!thread.clusters.iter().any(|cluster| cluster.id == 0x37));
+            let wifi = root_endpoint(false, battery);
+            assert_eq!(wifi.clusters.iter().find(|cluster| cluster.id == 0x31).unwrap().feature_map & 7, 1);
+            assert!(wifi.clusters.iter().any(|cluster| cluster.id == 0x36), "WiFi diagnostics");
+        }
     }
 
     #[test]
@@ -1880,7 +1937,7 @@ mod tests {
             let unit = nest(dev, sh);
             let mut shape = Shape::of(&unit);
             shape.has_fan = has_fan;
-            shape.endpoints(false, false)
+            shape.endpoints(false, false, false)
         };
         assert_eq!(
             ids(false, crate::fields! {}, crate::fields! {"can_heat" => true}),
@@ -1901,7 +1958,7 @@ mod tests {
         let mut shape = Shape::of(&nest(crate::fields! {}, crate::fields! {}));
         for themes in [false, true] {
             shape.themes = themes;
-            let endpoints = endpoints_for(&shape, false, false);
+            let endpoints = endpoints_for(&shape, false, false, false);
             let deployment_endpoints: Vec<_> = endpoints
                 .iter()
                 .filter(|e| e.clusters.iter().any(|c| c.id == theme_deploy::CLUSTER.id))
@@ -1912,11 +1969,231 @@ mod tests {
     }
 
     #[test]
+    fn thermostat_only_keeps_the_standard_clusters_on_both_networks() {
+        let unit = nest(
+            crate::fields! {
+                "has_fan" => true, "has_hot_water_control" => true, "has_heat_pump" => true,
+                "has_aux_heat" => true, "has_humidifier" => true
+            },
+            crate::fields! {"can_heat" => true, "can_cool" => true},
+        );
+        let mut shape = Shape::of(&unit).retain_boiler(&[64, 75, 76, 77]);
+        shape.themes = true;
+        shape.paired = true;
+        for thread in [false, true] {
+            // Even stored boiler descriptors and all additional endpoints stay hidden.
+            let endpoints = endpoints_for(&shape, thread, true, true);
+            assert_eq!(endpoints.iter().map(|endpoint| endpoint.id).collect::<Vec<_>>(), [0, THERMOSTAT]);
+            let root = &endpoints[0];
+            assert!(root.clusters.iter().any(|cluster| cluster.id == OtaRequestorHandler::CLUSTER.id));
+            let network = root.clusters.iter().find(|cluster| cluster.id == 0x31).unwrap();
+            assert_eq!(network.feature_map & 7, if thread { 2 } else { 1 });
+            let thermostat = &endpoints[1];
+            for cluster in
+                [desc::DescHandler::CLUSTER, identify::CLUSTER, Humidity::CLUSTER, Display::CLUSTER, Fan::CLUSTER]
+            {
+                assert!(thermostat.clusters.iter().any(|actual| actual.id == cluster.id));
+            }
+            let controls = thermostat.clusters.iter().find(|cluster| cluster.id == Thermostat::CLUSTER.id).unwrap();
+            for attribute in [
+                thermostat_cluster::AttributeId::LocalTemperature,
+                thermostat_cluster::AttributeId::OccupiedHeatingSetpoint,
+                thermostat_cluster::AttributeId::OccupiedCoolingSetpoint,
+                thermostat_cluster::AttributeId::SystemMode,
+                thermostat_cluster::AttributeId::TemperatureSetpointHold,
+                thermostat_cluster::AttributeId::ActivePresetHandle,
+                thermostat_cluster::AttributeId::ActiveScheduleHandle,
+            ] {
+                assert!(controls.attribute(attribute as u32).is_some(), "{attribute:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn thermostat_only_moves_fan_control_onto_the_thermostat_when_equipped() {
+        let unit = nest(crate::fields! {}, crate::fields! {});
+        let mut shape = Shape::of(&unit);
+        for equipment in [Equipment::Heat, Equipment::Cool, Equipment::Both] {
+            shape.equipment = equipment;
+            for has_fan in [false, true] {
+                shape.has_fan = has_fan;
+                for thread in [false, true] {
+                    for thermostat_only in [false, true] {
+                        let endpoints = endpoints_for(&shape, thread, false, thermostat_only);
+                        let fans: Vec<_> = endpoints
+                            .iter()
+                            .filter(|e| e.clusters.iter().any(|c| c.id == Fan::CLUSTER.id))
+                            .map(|e| e.id)
+                            .collect();
+                        let expected = if !has_fan {
+                            vec![]
+                        } else if thermostat_only {
+                            vec![THERMOSTAT]
+                        } else {
+                            vec![extras::FAN]
+                        };
+                        assert_eq!(fans, expected);
+                        if thermostat_only {
+                            assert_eq!(endpoints.iter().map(|e| e.id).collect::<Vec<_>>(), [0, THERMOSTAT]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thermostat_only_keeps_battery_on_the_root_without_a_separate_device() {
+        let shape = Shape::of(&nest(crate::fields! {}, crate::fields! {}));
+        for thread in [false, true] {
+            for thermostat_only in [false, true] {
+                let endpoints = endpoints_for(&shape, thread, false, thermostat_only);
+                let batteries: Vec<_> = endpoints
+                    .iter()
+                    .filter(|e| e.clusters.iter().any(|c| c.id == Battery::CLUSTER.id))
+                    .map(|e| e.id)
+                    .collect();
+                assert_eq!(batteries, [if thermostat_only { 0 } else { extras::BATTERY }]);
+                let root = &endpoints[0];
+                let types: Vec<_> = root.device_types.iter().map(|d| d.dtype).collect();
+                assert_eq!(types.contains(&DEV_TYPE_POWER_SOURCE.dtype), thermostat_only);
+                assert!(types.contains(&DEV_TYPE_ROOT_NODE.dtype));
+                assert!(types.contains(&DEV_TYPE_OTA_REQUESTOR.dtype));
+                assert_eq!(root.client_clusters, [OTA_PROVIDER]);
+                assert!(root.clusters.iter().any(|c| c.id == OtaRequestorHandler::CLUSTER.id));
+                if thermostat_only {
+                    assert_eq!(endpoints.iter().map(|e| e.id).collect::<Vec<_>>(), [0, THERMOSTAT]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn battery_reads_reach_root_and_separate_endpoints_on_both_networks() {
+        use rs_matter::dm::devices::test::DAC_PRIVKEY;
+        use rs_matter::dm::{AsyncHandler, ReadReplyInstance};
+        use rs_matter::im::AttrResp;
+        use rs_matter::tlv::FromTLV;
+        use rs_matter::utils::storage::WriteBuf;
+
+        let unit = nest(crate::fields! {"battery_level" => 3.7}, crate::fields! {});
+        let shape = Shape::of(&unit);
+        let controller = wifi::Controller::default();
+        let info = BasicInfoConfig::new();
+        let matter = Matter::new(
+            &info,
+            rs_matter::dm::devices::test::TEST_DEV_COMM.into(),
+            &rs_matter::dm::devices::test::TEST_DEV_ATT,
+            MATTER_PORT,
+        );
+        let networks = rs_matter::utils::sync::blocking::Mutex::new(rs_matter::utils::cell::RefCell::new(
+            wifi::WifiNetworks::new(),
+        ));
+        let ota = ota::Ota::new();
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
+        for thread in [false, true] {
+            for thermostat_only in [false, true] {
+                let endpoints = Box::leak(endpoints_for(&shape, thread, false, thermostat_only).into_boxed_slice());
+                let model = data_model(
+                    &matter,
+                    Node::new(endpoints),
+                    crypto.rand().unwrap(),
+                    unit.clone(),
+                    shape.equipment,
+                    shape.switches.clone(),
+                    controller.root(&matter, netstore::Shared(&networks), rand::rng()),
+                    &ota,
+                );
+                let mut ctx = ctx(if thermostat_only { 0 } else { extras::BATTERY });
+                ctx.endpoints = endpoints;
+                ctx.attr.cluster_id = Battery::CLUSTER.id;
+                ctx.attr.attr_id = power_source::AttributeId::BatVoltage as u32;
+                let mut buf = [0u8; 128];
+                let mut wb = WriteBuf::new(&mut buf);
+                let reply = ReadReplyInstance::new(&ctx.attr, &mut wb);
+                futures_lite::future::block_on(model.read(&ctx, reply)).unwrap();
+                let len = wb.get_tail();
+                let response = AttrResp::from_tlv(&TLVElement::new(&buf[..len])).unwrap();
+                let AttrResp::Data(data) = response else { panic!("battery read returned a status") };
+                assert_eq!(data.path.endpoint, Some(ctx.attr.endpoint_id));
+                assert_eq!(data.data.u32().unwrap(), 3700);
+            }
+        }
+    }
+
+    #[test]
+    fn thermostat_only_descriptors_do_not_list_hidden_devices() {
+        use rs_matter::dm::ArrayAttributeRead;
+        use rs_matter::tlv::{TLVArray, TLVTag, TLVWriteParent, ToTLVArrayBuilder};
+        use rs_matter::utils::storage::WriteBuf;
+
+        let shape = Shape::of(&nest(crate::fields! {"has_fan" => true}, crate::fields! {"can_heat" => true}));
+        for thread in [false, true] {
+            let endpoints = Box::leak(endpoints_for(&shape, thread, true, true).into_boxed_slice());
+            let node = Node::new(endpoints);
+            for hidden in shape.endpoints(thread, true, false).into_iter().filter(|id| *id > THERMOSTAT) {
+                assert!(node.endpoint(hidden).is_none(), "hidden endpoint {hidden} in the data model");
+            }
+            let descriptor = desc::DescHandler::new(Dataver::new(0));
+            for endpoint in [0, THERMOSTAT] {
+                let mut ctx = ctx(endpoint);
+                ctx.endpoints = endpoints;
+                let mut buf = [0u8; 32];
+                let mut wb = WriteBuf::new(&mut buf);
+                let array = ToTLVArrayBuilder::new(TLVWriteParent::new("test", &mut wb), &TLVTag::Anonymous).unwrap();
+                descriptor.parts_list(ctx, ArrayAttributeRead::ReadAll(array)).unwrap();
+                let len = wb.get_tail();
+                let parts: TLVArray<'_, u16> = TLVArray::new(TLVElement::new(&buf[..len])).unwrap();
+                let actual: Vec<_> = parts.iter().map(Result::unwrap).collect();
+                assert_eq!(actual, if endpoint == 0 { vec![THERMOSTAT] } else { vec![] });
+            }
+        }
+    }
+
+    #[test]
+    fn thermostat_only_rebuilds_for_equipment_changes_but_not_hidden_devices() {
+        let unit = nest(crate::fields! {}, crate::fields! {"can_heat" => true});
+        let first = Shape::of(&unit);
+        unit.bridge.store.merge(
+            &format!("device.{}", unit.bridge.serial),
+            &crate::fields! {"has_hot_water_control" => true},
+            0,
+            0,
+            true,
+        );
+        let extra_devices = Shape::of(&unit);
+        for thread in [false, true] {
+            assert!(!first.grows_into(&extra_devices, thread, true, true));
+            assert!(first.grows_into(&extra_devices, thread, true, false));
+        }
+        unit.bridge.store.merge(
+            &format!("device.{}", unit.bridge.serial),
+            &crate::fields! {"has_fan" => true},
+            0,
+            0,
+            true,
+        );
+        let with_fan = Shape::of(&unit);
+        for thread in [false, true] {
+            assert!(extra_devices.grows_into(&with_fan, thread, true, true));
+            assert!(with_fan.grows_into(&extra_devices, thread, true, true));
+        }
+        unit.bridge.store.merge(
+            &format!("shared.{}", unit.bridge.serial),
+            &crate::fields! {"can_cool" => true},
+            0,
+            0,
+            true,
+        );
+        assert!(with_fan.grows_into(&Shape::of(&unit), false, true, true));
+    }
+
+    #[test]
     fn boiler_temperatures_add_distinct_endpoints() {
         let mut shape = Shape::of(&nest(crate::fields! {}, crate::fields! {}));
-        let before = shape.endpoints(false, false);
+        let before = shape.endpoints(false, false, false);
         shape.boiler.telemetry = true;
-        let after = shape.endpoints(false, false);
+        let after = shape.endpoints(false, false, false);
         assert!(after.windows(2).all(|pair| pair[0] < pair[1]));
         for &(id, key, _) in extras::BOILER_TEMPERATURES {
             assert!(!before.contains(&id) && after.contains(&id));
@@ -1931,7 +2208,7 @@ mod tests {
         let unit = nest(crate::fields! {"radiant_control_enabled"=>true}, crate::fields! {"can_heat"=>true});
         let previous = [64, 75, 76, 77];
         let shape = Shape::of(&unit).retain_boiler(&previous);
-        let endpoints = shape.endpoints(false, false);
+        let endpoints = shape.endpoints(false, false, false);
         assert!(previous.iter().all(|id| endpoints.contains(id)));
         assert!(!endpoints.contains(&extras::LIVE_SUPPLY_LIMIT));
         assert_eq!(shape.switches.iter().filter(|s| s.endpoint == extras::TRUE_RADIANT).count(), 1);
@@ -1952,7 +2229,7 @@ mod tests {
         offer(&unit.bridge, &[("18B4300000000001", "Hall"), ("18B4300000000002", "Office")]);
         let shape = Shape::of(&unit);
         assert_eq!(shape.sensors, [101, 102]);
-        let endpoints = endpoints_for(&shape, false, false);
+        let endpoints = endpoints_for(&shape, false, false, false);
         let endpoint = |id| endpoints.iter().find(|e| e.id == id).unwrap();
         assert_eq!(endpoint(sensors::AGGREGATOR).device_types[0].dtype, DEV_TYPE_AGGREGATOR.dtype);
         let hall = endpoint(101);
@@ -1971,7 +2248,7 @@ mod tests {
         assert_eq!(without.sensors, [101, 102]);
         assert!(sensors::sensor(&unit, 101).is_none());
         offer(&unit.bridge, &[("18B4300000000002", "Office"), ("18B4300000000003", "Hall")]);
-        assert!(shape.grows_into(&Shape::of(&unit), false, false));
+        assert!(shape.grows_into(&Shape::of(&unit), false, false, false));
         assert_eq!(Shape::of(&unit).sensors, [101, 102, 103]);
     }
 
@@ -2001,17 +2278,18 @@ mod tests {
             assert_eq!(endpoint(&without, key), endpoint(&with, key), "{key}");
         }
         assert_eq!((endpoint(&with, "hot_water_boost"), endpoint(&with, "hot_water_schedule")), (Some(30), Some(31)));
-        let ids = with.endpoints(false, false);
+        let ids = with.endpoints(false, false, false);
         assert!(
             ids.contains(&extras::HOT_WATER_BOOST)
-                && !without.endpoints(false, false).contains(&extras::HOT_WATER_BOOST)
+                && !without.endpoints(false, false, false).contains(&extras::HOT_WATER_BOOST)
         );
         assert!(ids.windows(2).all(|w| w[0] < w[1]), "ascending: {ids:?}");
         // Hot water reported later is served at once; hot water gone waits for a restart.
-        assert!(without.grows_into(&with, false, false));
-        assert!(!with.grows_into(&without, false, false));
+        assert!(without.grows_into(&with, false, false, false));
+        assert!(!with.grows_into(&without, false, false, false));
         assert!(!with.grows_into(
             &Shape::of(&nest(dev(true), crate::fields! {"can_heat" => true, "can_cool" => true})),
+            false,
             false,
             false
         ));
@@ -2040,7 +2318,7 @@ mod tests {
         let note = |thread, external| {
             let shape = Shape::of(&unit);
             let network = if thread { "thread" } else { "wifi" };
-            note_shape(&matter, &kv, &dir, network, &shape, &shape.endpoints(thread, external))
+            note_shape(&matter, &kv, &dir, network, &shape, &shape.endpoints(thread, external, false), false)
         };
         assert!(note(false, false), "none served before");
         assert!(!note(false, false), "the same again");
@@ -2052,6 +2330,72 @@ mod tests {
         assert!(!note(false, true));
         assert_eq!(version(), first + 3);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn thermostat_only_changes_persist_without_restoring_old_endpoints() {
+        use rs_matter::dm::devices::test::TEST_DEV_ATT;
+        let dir = tempfile::tempdir().unwrap();
+        let info = BasicInfoConfig::new();
+        let comm = || BasicCommData {
+            password: Spake2pVerifierPassword::new_from_ref(Spake2pVerifierPasswordRef::new(
+                &20202021u32.to_le_bytes(),
+            )),
+            discriminator: 3840,
+        };
+        let matter = Matter::new(&info, comm().into(), &TEST_DEV_ATT, MATTER_PORT);
+        let kv = matter.kv(DirKvBlobStore::new(dir.path().into()));
+        matter.startup(&kv).unwrap();
+        let unit = nest(crate::fields! {}, crate::fields! {"can_heat" => true});
+        let note = |matter: &Matter, thermostat_only| {
+            let kv = matter.kv(DirKvBlobStore::new(dir.path().into()));
+            let shape = Shape::of(&unit);
+            note_shape(
+                matter,
+                kv,
+                dir.path(),
+                "thread",
+                &shape,
+                &shape.endpoints(true, true, thermostat_only),
+                thermostat_only,
+            )
+        };
+        assert!(note(&matter, false));
+        assert!(note(&matter, true), "removing extra endpoints changes the descriptors");
+        let before_upgrade = matter.with_state(|state| state.basic_info_settings.configuration_version);
+        std::fs::write(dir.path().join(SHAPE_FILE), "thread Thermostat { equipment: Heat, has_fan: false } [0, 1]")
+            .unwrap();
+        assert!(note(&matter, true), "adding root battery diagnostics updates existing thermostat-only installs");
+        assert!(!note(&matter, true));
+        let version = matter.with_state(|state| state.basic_info_settings.configuration_version);
+        assert_eq!(version, before_upgrade + 1);
+        unit.bridge.store.merge(
+            &format!("device.{}", unit.bridge.serial),
+            &crate::fields! {"has_hot_water_control" => true},
+            0,
+            0,
+            true,
+        );
+        assert!(!note(&matter, true), "hidden device changes do not change descriptors");
+        let saved = std::fs::read_to_string(dir.path().join(SHAPE_FILE)).unwrap();
+        let saved_endpoints: Vec<u16> = serde_json::from_str(saved.rsplit_once("} ").unwrap().1).unwrap();
+        assert_eq!(saved_endpoints, [0, THERMOSTAT]);
+        let restarted = Matter::new(&info, comm().into(), &TEST_DEV_ATT, MATTER_PORT);
+        restarted.startup(restarted.kv(DirKvBlobStore::new(dir.path().into()))).unwrap();
+        assert!(!note(&restarted, true));
+        assert_eq!(restarted.with_state(|state| state.basic_info_settings.configuration_version), version);
+        unit.bridge.store.merge(
+            &format!("device.{}", unit.bridge.serial),
+            &crate::fields! {"has_fan" => true},
+            0,
+            0,
+            true,
+        );
+        assert!(note(&restarted, true), "adding fan control changes the thermostat's clusters");
+        assert_eq!(restarted.with_state(|state| state.basic_info_settings.configuration_version), version + 1);
+        assert!(!note(&restarted, true));
+        assert!(note(&restarted, false), "restoring extra endpoints changes the descriptors again");
+        assert_eq!(restarted.with_state(|state| state.basic_info_settings.configuration_version), version + 2);
     }
 
     #[test]

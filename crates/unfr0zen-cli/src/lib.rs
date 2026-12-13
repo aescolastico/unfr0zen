@@ -97,6 +97,9 @@ struct Args {
     /// serve Matter over Thread too, through the unit's radio (needs --matter; replaces the wireless Heat Link, excludes --zigbee)
     #[arg(long, help_heading = "Root filesystem options")]
     matter_thread: bool,
+    /// expose the thermostat without additional Matter devices such as Home, Away and Hold (needs --matter)
+    #[arg(long, help_heading = "Root filesystem options")]
+    matter_thermostat_only: bool,
     /// join a Zigbee network through the unit's radio, as a thermostat (replaces the wireless Heat Link); pair by permitting joins on the coordinator
     #[arg(long, help_heading = "Root filesystem options")]
     zigbee: bool,
@@ -233,6 +236,7 @@ impl Args {
             ha_entity_root: self.ha_entity_root.clone(),
             matter: self.matter,
             matter_thread: self.matter_thread,
+            matter_thermostat_only: self.matter_thermostat_only,
             matter_code: self.matter_code.clone(),
             zigbee: self.zigbee,
             wwn_boiler: self.wwn_boiler,
@@ -529,5 +533,11 @@ mod logged_arguments_tests {
             "Arguments: --zigbee --root-password *** --mqtt=mqtt://***@broker.lan:1883 \
                     --mqtt-user *** --matter-code=*** --mqtt-ca ca.pem"
         );
+    }
+    #[test]
+    fn thermostat_only_requires_matter() {
+        assert!(Args::try_parse_from(["unfr0zen", "--matter-thermostat-only"]).is_err());
+        let args = Args::try_parse_from(["unfr0zen", "--matter", "--matter-thermostat-only"]).unwrap();
+        assert!(args.setup_inputs().matter_thermostat_only);
     }
 }

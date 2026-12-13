@@ -541,6 +541,8 @@ pub struct Options {
     pub block_cloud: bool,
     pub mqtt: Option<Mqtt>,
     pub matter: Option<Matter>,
+    /// Expose only Matter's root and thermostat endpoints.
+    pub matter_thermostat_only: bool,
     /// The name MQTT and Matter give the unit; None keeps the unit's.
     pub device_name: Option<String>,
     /// The library nlsleepd preloads for Matter (platform/common/wakefilter):
@@ -1027,6 +1029,9 @@ pub fn set_up_with_screen<V: Volume>(
     if options.thread.is_some() && (options.matter.is_none() || options.zigbee) {
         return device("Matter over Thread requires Matter and exclusive radio access");
     }
+    if options.matter_thermostat_only && options.matter.is_none() {
+        return device("--matter-thermostat-only needs --matter");
+    }
     if options.ssh_key_only && (!options.ssh || options.ssh_public_key.is_none()) {
         return device("SSH without password login needs SSH and a public key to log in with");
     }
@@ -1127,6 +1132,12 @@ pub fn set_up_with_screen<V: Volume>(
                 env!("UNFR0ZEN_ROOT"),
                 "/crates/nestlocal/rootfs/thread.monitrc"
             )));
+        }
+        if options.matter_thermostat_only {
+            let overlay = overlay.as_mut().unwrap();
+            let (_, _, line) = overlay.files.iter_mut().find(|(name, _, _)| name == nestlocal::OPTIONS).unwrap();
+            line.pop();
+            line.extend_from_slice(b" -matter-thermostat-only\n");
         }
         if let Some(doom) = options.doom.as_mut() {
             let overlay = overlay.as_mut().unwrap();
@@ -2102,6 +2113,32 @@ esac
 
     fn names(changes: &[Change]) -> BTreeSet<&str> {
         changes.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    #[test]
+    fn thermostat_only_is_installed_for_wifi_and_thread_and_can_be_removed() {
+        let pki = nestlocal::generate_pki().unwrap();
+        for thread in [false, true] {
+            let mut volume = nestlocal_unit(Some(&pki));
+            let mut requested = Options {
+                matter: Some(Matter::from_pairing_code(nestlocal::DEFAULT_MATTER_CODE).unwrap()),
+                matter_thermostat_only: true,
+                thread: thread.then(|| Overlay { files: Vec::new(), directories: Vec::new() }),
+                ..options()
+            };
+            set_up(&mut volume, &requested, false).unwrap();
+            let line = volume.text(nestlocal::OPTIONS);
+            assert!(line.split_whitespace().any(|flag| flag == "-matter-thermostat-only"));
+            assert_eq!(line.contains("-matter-thread"), thread);
+            assert!(set_up(&mut volume, &requested, false).unwrap().is_empty());
+            requested.matter_thermostat_only = false;
+            set_up(&mut volume, &requested, false).unwrap();
+            assert!(!volume.text(nestlocal::OPTIONS).contains("-matter-thermostat-only"));
+        }
+        let mut volume = FakeVolume::new(stock());
+        let before = volume.files.clone();
+        assert!(set_up(&mut volume, &Options { matter_thermostat_only: true, ..options() }, false).is_err());
+        assert_eq!(volume.files, before, "Matter-only options without Matter write nothing");
     }
 
     #[test]

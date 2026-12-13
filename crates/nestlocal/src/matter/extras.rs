@@ -1,9 +1,9 @@
-//! Everything beside the Thermostat cluster, each on the endpoint Home
-//! Assistant reads it from: humidity and the display's °C/°F on the
-//! thermostat's own; the backplate temperature, the battery, the fan, the fan
-//! timer, the fan schedule and the unit's switches on endpoints of their own,
-//! each named by a fixed label (ha_entitylabel, which Home Assistant names
-//! the test vendor's entities by).
+//! Everything beside the Thermostat cluster. Humidity and the display's
+//! °C/°F share the thermostat endpoint. With additional devices enabled,
+//! backplate temperature, battery, fan, timers, schedules and switches have
+//! separate endpoints, named by the fixed label ha_entitylabel for Home
+//! Assistant. Thermostat-only mode keeps battery diagnostics on the root
+//! and fan control on the thermostat, omitting the separate endpoints.
 
 use std::sync::Arc;
 
@@ -1650,7 +1650,7 @@ mod tests {
             fields! {"can_heat" => true},
         );
         let watch = &unit.bridge.opentherm;
-        let ids = || crate::matter::Shape::of(&unit).endpoints(false, false);
+        let ids = || crate::matter::Shape::of(&unit).endpoints(false, false, false);
         assert!(!ids().contains(&TRUE_RADIANT));
         assert!(unit.apply("radiant_control_enabled", "ON").is_err());
         let now = chrono::Utc::now();
@@ -2031,7 +2031,9 @@ mod tests {
         let backplate = Backplate { dataver: Dataver::new(0), nest: unit.clone() };
         assert_eq!(backplate.measured_value(ctx(2)).unwrap(), Nullable::some(2200));
         let battery = Battery { dataver: Dataver::new(0), nest: unit };
-        assert_eq!(battery.bat_voltage(ctx(3)).unwrap(), Nullable::some(3922));
+        for endpoint in [0, BATTERY] {
+            assert_eq!(battery.bat_voltage(ctx(endpoint)).unwrap(), Nullable::some(3922));
+        }
 
         let unit = nest(fields! {}, fields! {});
         assert_eq!(
@@ -2042,7 +2044,24 @@ mod tests {
             Backplate { dataver: Dataver::new(0), nest: unit.clone() }.measured_value(ctx(2)).unwrap(),
             Nullable::none()
         );
-        assert_eq!(Battery { dataver: Dataver::new(0), nest: unit }.bat_voltage(ctx(3)).unwrap(), Nullable::none());
+        let battery = Battery { dataver: Dataver::new(0), nest: unit };
+        for endpoint in [0, BATTERY] {
+            assert_eq!(battery.bat_voltage(ctx(endpoint)).unwrap(), Nullable::none());
+        }
+    }
+
+    #[test]
+    fn battery_identifies_the_thermostat_from_root_or_separate_endpoint() {
+        let battery = Battery { dataver: Dataver::new(0), nest: nest(fields! {}, fields! {}) };
+        for endpoint in [0, BATTERY] {
+            let mut buf = [0u8; 32];
+            let mut wb = WriteBuf::new(&mut buf);
+            let array = ToTLVArrayBuilder::new(TLVWriteParent::new("test", &mut wb), &TLVTag::Anonymous).unwrap();
+            battery.endpoint_list(ctx(endpoint), ArrayAttributeRead::ReadAll(array)).unwrap();
+            let len = wb.get_tail();
+            let list: TLVArray<'_, u16> = TLVArray::new(TLVElement::new(&buf[..len])).unwrap();
+            assert_eq!(list.iter().map(Result::unwrap).collect::<Vec<_>>(), [THERMOSTAT]);
+        }
     }
 
     #[test]
@@ -2084,12 +2103,16 @@ mod tests {
             let unit = nest(fields! {"battery_level" => volts}, fields! {});
             unit.bridge.power.set(external);
             let battery = Battery { dataver: Dataver::new(0), nest: unit };
-            assert_eq!(battery.status(ctx(3)).unwrap(), status, "{volts} {external:?}");
-            assert_eq!(battery.bat_charge_state(ctx(3)).unwrap(), charge, "{volts} {external:?}");
-            assert_eq!(battery.bat_percent_remaining(ctx(3)).unwrap(), Nullable::some(half_percent));
+            for endpoint in [0, BATTERY] {
+                assert_eq!(battery.status(ctx(endpoint)).unwrap(), status, "{volts} {external:?}");
+                assert_eq!(battery.bat_charge_state(ctx(endpoint)).unwrap(), charge, "{volts} {external:?}");
+                assert_eq!(battery.bat_percent_remaining(ctx(endpoint)).unwrap(), Nullable::some(half_percent));
+            }
         }
         let battery = Battery { dataver: Dataver::new(0), nest: nest(fields! {}, fields! {}) };
-        assert_eq!(battery.bat_percent_remaining(ctx(3)).unwrap(), Nullable::none());
+        for endpoint in [0, BATTERY] {
+            assert_eq!(battery.bat_percent_remaining(ctx(endpoint)).unwrap(), Nullable::none());
+        }
     }
 
     #[test]
@@ -2106,7 +2129,9 @@ mod tests {
         ] {
             let dev = volts.map_or_else(Fields::new, |v| fields! {"battery_level" => v});
             let battery = Battery { dataver: Dataver::new(0), nest: nest(dev, fields! {}) };
-            assert_eq!(battery.bat_charge_level(ctx(3)).unwrap(), want, "{volts:?}");
+            for endpoint in [0, BATTERY] {
+                assert_eq!(battery.bat_charge_level(ctx(endpoint)).unwrap(), want, "{volts:?}");
+            }
         }
     }
 
@@ -2344,7 +2369,7 @@ mod tests {
         let unit = nest(fields! {}, fields! {});
         let bridge = &unit.bridge;
         let source = TemperatureSource { dataver: Dataver::new(0), nest: unit.clone() };
-        let descriptor = || super::super::Shape::of(&unit).endpoints(false, false).contains(&PAIRED_SENSOR);
+        let descriptor = || super::super::Shape::of(&unit).endpoints(false, false, false).contains(&PAIRED_SENSOR);
         let mode = || source.current_mode(ctx(PAIRED_SENSOR)).unwrap();
         let change = |mode| {
             source.handle_change_to_mode(

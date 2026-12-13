@@ -29,6 +29,7 @@ pub struct Form {
     device_name: String,
     ha_entity_root: String,
     pub matter: MatterCode,
+    matter_thermostat_only: bool,
     radio: Radio,
     wwn_boiler: bool,
     pub ssh: bool,
@@ -166,6 +167,7 @@ struct Remembered {
     ha_entity_root: String,
     matter: bool,
     matter_thread: bool,
+    matter_thermostat_only: bool,
     zigbee: bool,
     wwn_boiler: bool,
     ssh: bool,
@@ -205,6 +207,7 @@ impl Form {
             ha_entity_root: self.ha_entity_root.clone(),
             matter: self.matter.on,
             matter_thread: self.radio == Radio::Thread,
+            matter_thermostat_only: self.matter_thermostat_only,
             zigbee: self.radio == Radio::Zigbee,
             wwn_boiler: self.wwn_boiler,
             ssh: self.ssh,
@@ -237,6 +240,7 @@ impl Form {
         form.device_name = r.device_name;
         form.ha_entity_root = r.ha_entity_root;
         form.matter.on = r.matter;
+        form.matter_thermostat_only = r.matter_thermostat_only;
         form.radio = match (r.zigbee, r.matter && r.matter_thread) {
             (true, false) => Radio::Zigbee,
             (false, true) => Radio::Thread,
@@ -315,6 +319,7 @@ impl Form {
             ha_entity_root: self.mqtt.on.then(|| text(self.ha_entity_root.trim())).flatten(),
             matter: self.matter.on,
             matter_thread: self.matter.on && self.radio == Radio::Thread,
+            matter_thermostat_only: self.matter.on && self.matter_thermostat_only,
             matter_code: self.matter.on.then(|| self.matter.code.clone()),
             zigbee: self.radio == Radio::Zigbee,
             wwn_boiler: self.wwn_boiler && self.offers_wwn_boiler(),
@@ -588,6 +593,16 @@ impl Form {
         );
 
         self.matter_and_radio_ui(ui);
+        let mut extras = !self.matter_thermostat_only;
+        ui.add_enabled_ui(self.matter.on, |ui| {
+            crate::switch_row(
+                ui,
+                &mut extras,
+                crate::tr!("form.matter.additional_devices"),
+                crate::tr!("form.matter.additional_devices_hint"),
+            );
+        });
+        self.matter_thermostat_only = !extras;
         // The names Home Assistant shows: the device's, for MQTT and Matter,
         // and the entity IDs' root, for MQTT alone.
         if self.names_device() {
@@ -1560,5 +1575,14 @@ mod tests {
         form.last_device = Some(Device::Diamond3);
         assert!(!form.inputs().dark_theme, "only for a gen 1 or gen 2");
         assert!(!form.dialog_pending());
+    }
+    #[test]
+    fn matter_extras_are_optional() {
+        let mut form = Form::new();
+        assert!(!form.inputs().matter_thermostat_only, "extra devices remain enabled by default");
+        form.matter_thermostat_only = true;
+        assert!(!form.inputs().matter_thermostat_only, "Matter is still off");
+        form.matter.on = true;
+        assert!(form.inputs().matter_thermostat_only);
     }
 }

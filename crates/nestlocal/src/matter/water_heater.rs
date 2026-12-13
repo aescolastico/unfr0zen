@@ -935,7 +935,7 @@ mod tests {
     fn the_water_heater_comes_with_hot_water_control() {
         let ids = |hot_water| {
             super::super::Shape::of(&unit(fields! {"has_hot_water_control" => hot_water, "has_fan" => true}))
-                .endpoints(false, true)
+                .endpoints(false, true, false)
         };
         assert!(!ids(false).contains(&WATER_HEATER));
         assert!(ids(true).contains(&WATER_HEATER));
