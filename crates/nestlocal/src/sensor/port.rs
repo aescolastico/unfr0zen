@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use super::chip::Chip;
 use super::paired::Keys;
+use super::sleep_upload::SleepUpload;
 use super::Sensor;
 use crate::device::Da14580;
 use crate::logf;
@@ -289,18 +290,13 @@ pub(super) fn fetch_master() -> io::Result<(OwnedFd, bool)> {
 
 /// Gives the real chip Nest's sleep firmware, as nlclient does when it has no
 /// use for BLE: left in its boot ROM the chip would draw more.
-fn sleep_real_chip(ble: &'static Da14580) {
+fn sleep_real_chip(ble: &'static Da14580) -> io::Result<std::process::Child> {
     let reset = reset_dir(ble);
-    let status = std::process::Command::new("/nestlabs/sbin/da-loader")
+    std::process::Command::new("/nestlabs/sbin/da-loader")
         .args([ble.node, SLEEP_FIRMWARE, "57600", "no-rtscts", &reset])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
-    match status {
-        Ok(status) if status.success() => logf!("BLE stand-in: the BLE chip sleeps"),
-        Ok(status) => logf!("BLE stand-in: BLE chip's sleep firmware: {status}"),
-        Err(e) => logf!("BLE stand-in: BLE chip's sleep firmware: {e}"),
-    }
+        .spawn()
 }
 
 pub(super) fn write_all(fd: RawFd, mut bytes: &[u8]) {
@@ -418,19 +414,18 @@ fn run(
             stand_in = StandIn::new(Chip::running(scan));
         }
 
-        let mut sleeping: Option<std::thread::JoinHandle<()>> = None;
+        let mut upload = SleepUpload::new();
         while !relay_wanted() {
-            if lease::requested() {
-                if let Some(loader) = sleeping.take() {
-                    let _ = loader.join();
-                }
-                lease::set_lent(lease::requested());
-            } else {
-                lease::set_lent(false);
-                if sleeping.is_none() {
-                    sleeping = Some(std::thread::spawn(move || sleep_real_chip(ble)));
-                }
-            }
+            let lent = upload.turn(
+                lease::requested(),
+                Instant::now(),
+                || sleep_real_chip(ble),
+                |result| match result {
+                    Ok(()) => logf!("BLE stand-in: the BLE chip sleeps"),
+                    Err(e) => logf!("BLE stand-in: BLE chip's sleep firmware: {e}"),
+                },
+            );
+            lease::set_lent(lent);
             stand_in.turn(
                 sensor.as_deref(),
                 master.as_raw_fd(),
@@ -440,9 +435,7 @@ fn run(
             );
         }
         lease::set_lent(false);
-        if let Some(loader) = sleeping {
-            let _ = loader.join();
-        }
+        drop(upload);
         // nlclient loads its firmware and configures its scan on the real chip.
         write_all(master.as_raw_fd(), &[RESTART_BLE]);
     }

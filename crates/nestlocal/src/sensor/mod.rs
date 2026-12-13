@@ -17,6 +17,8 @@ pub mod port;
 pub mod readings;
 #[cfg(any(target_os = "linux", test))]
 mod relay;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod sleep_upload;
 pub mod socket;
 
 use std::io;

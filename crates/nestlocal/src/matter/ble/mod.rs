@@ -72,12 +72,15 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
         while !wanted() {
             idle().await;
         }
+        READY.store(true, Ordering::SeqCst);
         lease::request(true);
         let asked = Instant::now();
         while !lease::lent() && wanted() && asked.elapsed() < Duration::from_secs(15) {
             idle().await;
         }
-        let result = if lease::lent() {
+        let result = if !wanted() {
+            Ok(())
+        } else if lease::lent() {
             pair(matter, comm, btp, serial).await
         } else {
             Err(Error::new(ErrorKind::TimedOut, "the BLE chip was not handed over"))
@@ -85,7 +88,16 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
         CONNECTED.store(false, Ordering::SeqCst);
         btp.reset();
         lease::request(false);
+        // A retry needs a fresh grant, after the holder has seen the return.
+        let returned = Instant::now();
+        while lease::lent() {
+            if returned.elapsed() >= Duration::from_secs(15) {
+                return Err(Error::new(ErrorKind::TimedOut, "the BLE chip handover was not acknowledged"));
+            }
+            idle().await;
+        }
         if let Err(e) = result {
+            READY.store(false, Ordering::SeqCst);
             crate::logf!("matter BLE: {e}; this pairing goes on over IP");
             while wanted() {
                 idle().await;
