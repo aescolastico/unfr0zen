@@ -114,11 +114,21 @@ fn state_field(field: &str) -> Option<Vec<Path>> {
     }
 }
 
+/// Local controls kept outside a bucket's cloud-visible values.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LocalState {
+    schedules: Option<crate::thermostat::schedule::Catalog>,
+    paired_modes: Vec<crate::sensor::paired::Slot>,
+    backplate_selected: bool,
+    restored_learning: Option<crate::cloud::store::RestoredLearning>,
+}
+
 /// What Matter reads, as of the last change it was told of.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Seen {
     /// Every bucket, by key.
     objects: BTreeMap<String, Fields>,
+    local: BTreeMap<String, LocalState>,
     /// The state the clusters read (Nest::view).
     state: Fields,
     external: Option<f64>,
@@ -135,6 +145,21 @@ impl Seen {
     pub fn of(nest: &Nest) -> Self {
         Seen {
             objects: nest.bridge.store.all().into_iter().map(|o| (o.key.clone(), o.shown().clone())).collect(),
+            local: nest
+                .bridge
+                .store
+                .all()
+                .into_iter()
+                .filter_map(|object| {
+                    let state = LocalState {
+                        schedules: object.local_schedules,
+                        paired_modes: object.paired_modes,
+                        backplate_selected: object.backplate_selected,
+                        restored_learning: object.restored_learning,
+                    };
+                    (state != LocalState::default()).then_some((object.key, state))
+                })
+                .collect(),
             state: nest.view().state,
             external: nest.external_reading(),
             source: nest.temperature_source(),
@@ -155,6 +180,7 @@ impl Seen {
     /// Takes `now` as what Matter reads, its readings that moved less than
     /// their step held at what was last reported, and says what changed.
     pub fn advance(&mut self, mut now: Seen, serial: &str) -> Changed {
+        let live = now.clone();
         for key in [format!("device.{serial}"), format!("shared.{serial}")] {
             if let (Some(before), Some(after)) = (self.objects.get(&key), now.objects.get(&key)) {
                 let after = held(before, after);
@@ -170,14 +196,15 @@ impl Seen {
             now.sensed.light = self.sensed.light;
         }
         let changed = self.changes(&now, serial);
-        *self = now;
+        // A full report reads live values, including readings held above.
+        *self = if changed == Changed::All { live } else { now };
         changed
     }
 
     /// What changed from `self` to `now`, on the unit `serial`.
     fn changes(&self, now: &Seen, serial: &str) -> Changed {
         let mut paths = Vec::new();
-        if self.source != now.source {
+        if self.source != now.source || self.local != now.local {
             return Changed::All;
         }
         if self.external != now.external {
@@ -279,12 +306,42 @@ pub fn notify(notifier: &impl AttrChangeNotifier, changed: &Changed) {
 mod tests {
     use super::*;
     use crate::fields;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct Notified {
+        paths: RefCell<Vec<Path>>,
+        all: Cell<usize>,
+    }
+
+    impl AttrChangeNotifier for Notified {
+        fn notify_attr_changed(&self, e: EndptId, c: ClusterId, a: AttrId) {
+            self.paths.borrow_mut().push(Path::Attr(e, c, a));
+        }
+        fn notify_cluster_changed(&self, e: EndptId, c: ClusterId) {
+            self.paths.borrow_mut().push(Path::Cluster(e, c));
+        }
+        fn notify_endpoint_changed(&self, _: EndptId) {
+            panic!("readings must identify the affected cluster or attribute");
+        }
+        fn notify_all_changed(&self) {
+            self.all.set(self.all.get() + 1);
+        }
+    }
 
     fn seen(dev: Fields, sh: Fields, state: Fields) -> Seen {
         let mut objects = BTreeMap::new();
         objects.insert("device.S".to_string(), dev);
         objects.insert("shared.S".to_string(), sh);
-        Seen { objects, state, external: None, source: Some("backplate"), sensed: Sensed::default(), sensors: vec![] }
+        Seen {
+            objects,
+            local: BTreeMap::new(),
+            state,
+            external: None,
+            source: Some("backplate"),
+            sensed: Sensed::default(),
+            sensors: vec![],
+        }
     }
 
     fn base() -> Seen {
@@ -532,5 +589,107 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn a_full_report_advances_the_baseline_to_its_live_readings() {
+        let mut seen = base();
+        seen.state.insert("current_temperature".into(), 20.0.into());
+        seen.objects.get_mut("shared.S").unwrap().insert("current_temperature".into(), 20.0.into());
+        let mut now = seen.clone();
+        now.state.insert("current_temperature".into(), 20.09.into());
+        now.objects.get_mut("shared.S").unwrap().insert("current_temperature".into(), 20.09.into());
+        now.state.insert("mode".into(), "cool".into());
+        assert_eq!(seen.advance(now, "S"), Changed::All);
+
+        let mut now = seen.clone();
+        now.state.insert("current_temperature".into(), 19.99.into());
+        now.objects.get_mut("shared.S").unwrap().insert("current_temperature".into(), 19.99.into());
+        assert_eq!(seen.advance(now, "S"), Changed::Paths(vec![local_temperature()]));
+    }
+
+    #[test]
+    fn renaming_a_paired_sensor_reports_its_new_mode_label() {
+        let unit = crate::matter::tests::nest(fields! {}, fields! {"can_heat" => true});
+        let id = "18B4300000000001";
+        crate::sensor::paired::offer(&unit.bridge, &[(id, "Before")]);
+        let mut seen = Seen::of(&unit);
+        let settings = unit.bridge.store.get("rcs_settings.S").unwrap().value;
+        assert_eq!(unit.bridge.paired_menu().choices[0].label, "Before");
+
+        crate::sensor::paired::offer(&unit.bridge, &[(id, "After")]);
+        assert_eq!(unit.bridge.paired_menu().choices[0].label, "After");
+        assert_eq!(unit.bridge.store.get("rcs_settings.S").unwrap().value, settings);
+        let now = Seen::of(&unit);
+        assert_eq!(seen.state, now.state, "a rename does not change thermostat state");
+        assert_eq!(seen.source, now.source);
+        let changed = seen.advance(now, "S");
+        assert_eq!(changed, Changed::All);
+        let notified = Notified::default();
+        notify(&notified, &changed);
+        assert_eq!(notified.all.get(), 1);
+    }
+
+    #[test]
+    fn a_schedule_catalog_edit_reports_even_when_cloud_values_do_not_change() {
+        use crate::matter::thermostat::Equipment;
+        use crate::thermostat::schedule::{Catalog, SavedWeek};
+        use rs_matter::dm::{ArrayAttributeRead, Dataver};
+        use rs_matter::tlv::{TLVArray, TLVElement, TLVTag, TLVWriteParent};
+        use rs_matter::utils::storage::WriteBuf;
+
+        let info = rs_matter::dm::clusters::basic_info::BasicInfoConfig::new();
+        let matter = rs_matter::Matter::new(
+            &info,
+            rs_matter::dm::devices::test::TEST_DEV_COMM.into(),
+            &rs_matter::dm::devices::test::TEST_DEV_ATT,
+            5540,
+        );
+        let unit = crate::matter::tests::nest(fields! {}, fields! {"can_heat" => true});
+        let week = fields! {"schedule_mode" => "HEAT", "days" => serde_json::json!({})};
+        unit.bridge.store.merge("schedule.S", &week, 0, 0, false);
+        unit.bridge
+            .store
+            .update("schedule.S", 0, 0, false, |_, o| {
+                o.local_schedules = Some(Catalog {
+                    named: BTreeMap::from([("s1".into(), SavedWeek { name: Some("Before".into()), bucket: week })]),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+        let names = || {
+            let thermostat = Thermostat::new(Dataver::new(0), &matter, unit.clone(), Equipment::Heat);
+            let mut buf = [0; 2048];
+            let mut wb = WriteBuf::new(&mut buf);
+            let array = thermostat_cluster::ScheduleStructArrayBuilder::new(
+                TLVWriteParent::new("test", &mut wb),
+                &TLVTag::Anonymous,
+            )
+            .unwrap();
+            thermostat.schedules(crate::matter::tests::ctx(1), ArrayAttributeRead::ReadAll(array)).unwrap();
+            let len = wb.get_tail();
+            let list: TLVArray<'_, thermostat_cluster::ScheduleStruct<'_>> =
+                TLVArray::new(TLVElement::new(&buf[..len])).unwrap();
+            list.iter().filter_map(|s| s.unwrap().name().unwrap().map(str::to_owned)).collect::<Vec<_>>()
+        };
+        let mut seen = Seen::of(&unit);
+        assert_eq!(names(), ["Before"]);
+
+        unit.bridge
+            .store
+            .update("schedule.S", 0, 0, false, |_, o| {
+                o.local_schedules.as_mut().unwrap().named.get_mut("s1").unwrap().name = Some("After".into());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(names(), ["After"], "the actual Matter attribute changed");
+        let now = Seen::of(&unit);
+        assert_eq!(seen.objects, now.objects, "only local metadata changed");
+        assert_eq!(seen.state, now.state);
+        let changed = seen.advance(now, "S");
+        assert_eq!(changed, Changed::All);
+        let notified = Notified::default();
+        notify(&notified, &changed);
+        assert_eq!(notified.all.get(), 1);
     }
 }
