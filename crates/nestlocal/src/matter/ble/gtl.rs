@@ -48,24 +48,24 @@ impl Decoder {
 }
 
 /// GAPM inserts Flags itself; a Flags record in this buffer prevents advertising.
-pub fn configuration(service_data: &[u8], serial: &str) -> io::Result<[u8; 86]> {
+pub fn configuration(service_data: &[u8], name: &str) -> io::Result<[u8; 86]> {
     if service_data.is_empty() || service_data.len() > 16 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Matter advertising data"));
     }
-    if serial.is_empty() || serial.len() > 16 || !serial.is_ascii() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid BLE serial number"));
+    if name.is_empty() || name.len() > 16 || !name.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid BLE local name"));
     }
     let mut body = [0; 86];
     body[..2].copy_from_slice(&100u16.to_le_bytes()); // 62.5 ms
     body[8] = service_data.len() as u8;
     body[9..9 + service_data.len()].copy_from_slice(service_data);
-    body[37] = serial.len() as u8;
-    body[38..38 + serial.len()].copy_from_slice(serial.as_bytes());
-    body[54] = (6 + serial.len()) as u8;
+    body[37] = name.len() as u8;
+    body[38..38 + name.len()].copy_from_slice(name.as_bytes());
+    body[54] = (6 + name.len()) as u8;
     body[55..59].copy_from_slice(&[3, 3, 0xf6, 0xff]);
-    body[59] = (1 + serial.len()) as u8;
+    body[59] = (1 + name.len()) as u8;
     body[60] = 9; // Complete Local Name
-    body[61..61 + serial.len()].copy_from_slice(serial.as_bytes());
+    body[61..61 + name.len()].copy_from_slice(name.as_bytes());
     Ok(body)
 }
 
@@ -131,16 +131,32 @@ mod tests {
         let info = rs_matter::dm::clusters::basic_info::BasicInfoConfig::new();
         let adv = AdvData::new(&info, 3840);
         let service: Vec<_> = adv.service_iter().collect();
-        let serial = "09AA01AC25160NMZ";
-        let cfg = configuration(&service, serial).unwrap();
+        let name = "Nest Thermostat";
+        let cfg = configuration(&service, name).unwrap();
         assert_eq!(AdvData::parse_adv(&cfg[9..9 + cfg[8] as usize]), Some(adv));
-        assert_eq!(cfg[37], 16);
-        assert_eq!(&cfg[38..54], serial.as_bytes());
+        assert_eq!(cfg[37], 15);
+        assert_eq!(&cfg[38..53], name.as_bytes());
+        assert_eq!(cfg[53], 0);
         assert_eq!(&cfg[55..59], &[3, 3, 0xf6, 0xff]);
-        assert_eq!(cfg[54], 22);
-        assert_eq!(&cfg[59..61], &[17, 9]);
-        assert_eq!(&cfg[61..77], serial.as_bytes());
+        assert_eq!(cfg[54], 21);
+        assert_eq!(&cfg[59..61], &[16, 9]);
+        assert_eq!(&cfg[61..76], name.as_bytes());
+        assert!(cfg[76..].iter().all(|byte| *byte == 0));
         assert_eq!(frame(6, &[0]), [5, 1, 0xc8, 0x32, 0, 0x3f, 0, 3, 0, 6, 0, 0]);
+    }
+
+    #[test]
+    fn configured_ble_names_fit_the_fixed_gap_and_scan_response_fields() {
+        let name = "1234567890123456";
+        let cfg = configuration(&[2, 0x16, 0xff], name).unwrap();
+        assert_eq!(&cfg[38..54], name.as_bytes());
+        assert_eq!(cfg[54], 22);
+        assert!(cfg[54] <= 31, "the scan response must fit legacy BLE advertising");
+        assert_eq!(&cfg[59..61], &[17, 9]);
+        assert_eq!(&cfg[61..77], name.as_bytes());
+        for invalid in ["", "12345678901234567", "Étage", "Nest\n", "Nest\0"] {
+            assert_eq!(configuration(&[2, 0x16, 0xff], invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]

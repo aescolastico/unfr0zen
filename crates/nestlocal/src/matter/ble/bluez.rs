@@ -193,7 +193,7 @@ async fn confirmation(socket: Option<&Async<UnixDatagram>>) -> std::io::Result<u
     }
 }
 
-pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str) -> Result<(), String> {
+pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp) -> Result<(), String> {
     let bus = zbus::Connection::system().await.map_err(|e| e.to_string())?;
     let om = zbus::fdo::ObjectManagerProxy::new(&bus, "org.bluez", "/").await.map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -227,7 +227,8 @@ pub async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial:
         ..rs_matter::dm::clusters::basic_info::BasicInfoConfig::new()
     };
     let data = AdvData::new(&info, comm.discriminator).service_payload_iter().collect();
-    server.at(AD_PATH, Advertisement { name: serial.into(), data }).await.map_err(|e| e.to_string())?;
+    let name = super::advertising_name(matter.dev_det().device_name).into();
+    server.at(AD_PATH, Advertisement { name, data }).await.map_err(|e| e.to_string())?;
     let manager = zbus::Proxy::new(&bus, "org.bluez", adapter.as_str(), "org.bluez.GattManager1")
         .await
         .map_err(|e| e.to_string())?;

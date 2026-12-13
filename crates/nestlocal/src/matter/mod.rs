@@ -661,7 +661,7 @@ fn run_network<C: NetworkController>(
     let mut transport = pin!(async {
         match embassy_futures::select::select(
             matter.run(&crypto, network(), network(), &socket),
-            ble::run(&matter, &comm, &btp, info.serial_no),
+            ble::run(&matter, &comm, &btp),
         )
         .await
         {

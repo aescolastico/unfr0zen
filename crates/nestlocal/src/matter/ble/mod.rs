@@ -20,6 +20,18 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// for it, and only for it.
 static WANTED: AtomicBool = AtomicBool::new(false);
 
+/// The DA14580's GAP name occupies a fixed 16-byte ASCII field. Keep a
+/// longer or non-ASCII configured name in Matter's DNS-SD and NodeLabel,
+/// with a readable product name on BLE instead of the unit's serial number.
+#[cfg(any(target_os = "linux", test))]
+fn advertising_name(name: &str) -> &str {
+    if !name.is_empty() && name.len() <= 16 && name.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ') {
+        name
+    } else {
+        "Nest Thermostat"
+    }
+}
+
 pub fn want(wanted: bool) {
     WANTED.store(wanted, Ordering::SeqCst);
 }
@@ -35,10 +47,10 @@ pub fn ready() -> bool {
     READY.load(Ordering::SeqCst)
 }
 
-pub async fn run(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str) {
+pub async fn run(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp) {
     #[cfg(target_os = "linux")]
     {
-        if let Err(e) = serve(matter, comm, btp, serial).await {
+        if let Err(e) = serve(matter, comm, btp).await {
             crate::logf!("matter BLE: unavailable: {e}; IP commissioning remains available");
         }
         CONNECTED.store(false, Ordering::SeqCst);
@@ -46,16 +58,16 @@ pub async fn run(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &
         btp.reset();
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (matter, comm, btp, serial);
+    let _ = (matter, comm, btp);
     std::future::pending::<()>().await;
 }
 
 #[cfg(target_os = "linux")]
-async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str) -> std::io::Result<()> {
+async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp) -> std::io::Result<()> {
     use crate::sensor::port::{lease, owns_chip};
     use std::io::{Error, ErrorKind};
     if crate::device::current().bluez() {
-        return bluez::serve(matter, comm, btp, serial).await.map_err(std::io::Error::other);
+        return bluez::serve(matter, comm, btp).await.map_err(std::io::Error::other);
     }
     let ble = crate::device::current()
         .da14580()
@@ -78,7 +90,7 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
             idle().await;
         }
         let result = if lease::lent() {
-            pair(matter, comm, btp, serial).await
+            pair(matter, comm, btp).await
         } else {
             Err(Error::new(ErrorKind::TimedOut, "the BLE chip was not handed over"))
         };
@@ -97,7 +109,7 @@ async fn serve(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &st
 /// Matter's own firmware on the borrowed chip, advertising for the pairing
 /// until it ends and the commissioner has left.
 #[cfg(target_os = "linux")]
-async fn pair(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str) -> std::io::Result<()> {
+async fn pair(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp) -> std::io::Result<()> {
     use embassy_futures::select::{select, Either};
     use std::io::{Error, ErrorKind};
     let mut uart = uart::Uart::open()?;
@@ -107,7 +119,8 @@ async fn pair(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str
         ..rs_matter::dm::clusters::basic_info::BasicInfoConfig::new()
     };
     let service: Vec<u8> = AdvData::new(&info, comm.discriminator).service_iter().collect();
-    uart.command(2, &gtl::configuration(&service, serial)?, 4, &[1, 1]).await?;
+    let name = advertising_name(matter.dev_det().device_name);
+    uart.command(2, &gtl::configuration(&service, name)?, 4, &[1, 1]).await?;
     crate::logf!("matter BLE: DA14580 peripheral ready");
     let mut advertising = false;
     let mut peer = None;
@@ -212,6 +225,21 @@ async fn pair(matter: &Matter<'_>, comm: &BasicCommData, btp: &Btp, serial: &str
             }
             (0x24, [2, 1, _, _, 1]) => pending = None,
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ble_uses_a_readable_name_within_the_peripheral_limit() {
+        for name in ["Nest Thermostat", "Bedroom Nest", "1234567890123456"] {
+            assert_eq!(advertising_name(name), name);
+        }
+        for name in ["", "12345678901234567", "Étage", "Bedroom\nNest", "Nest\0", "Nest\x7f"] {
+            assert_eq!(advertising_name(name), "Nest Thermostat");
         }
     }
 }

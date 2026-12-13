@@ -96,6 +96,7 @@
                 <li><b><code>&lt;serial&gt;</code></b> in either stands for the thermostat's 16-character serial, which counts towards the limit (lowercase in the root, <code>kikoo_&lt;serial&gt;_lol</code> for example).</li>
             </ul>
             <p>Left empty, the thermostat keeps the names it has, so installing again for an update changes nothing. With a new root, Home Assistant (2025.10 or later) moves the thermostat's entities to the new IDs, with their history and what was set on them there (names, areas, icons); automations and dashboards need the new IDs. If Home Assistant isn't running when the thermostat connects after the install, the IDs change the next time it starts.</p>
+            <p>Bluetooth commissioning advertises <b>Nest Thermostat</b>, or the configured device name when it fits the peripheral's 16-byte printable ASCII limit. Longer or non-ASCII names remain available in IP discovery and the Matter node label. A controller chooses the name shown before pairing and may discover the same unit over both Bluetooth and IP; the advertisement name does not guarantee how it labels or combines those entries.</p>
             <h3>Entities</h3>
             <p>The climate entity shows the HVAC mode, fan mode, action and setpoints. With the Eco preset active, it shows the enabled Eco limits for the current mode. Clearing the preset restores the regular setpoints.</p>
             <ul class="chips">
