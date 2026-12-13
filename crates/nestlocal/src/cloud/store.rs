@@ -288,11 +288,14 @@ impl Store {
             if changed {
                 o.revision = if rev > o.revision { rev } else { o.revision + 1 };
                 o.timestamp = if corrected {
-                    now_ms().max(ts.saturating_add(1))
+                    now_ms().max(ts.saturating_add(1)).max(o.timestamp.saturating_add(1))
                 } else if ts > 0 {
                     ts
                 } else {
-                    now_ms()
+                    // nlclient gates uploads on the last service timestamp.
+                    // A clock correction must not put an acknowledged change
+                    // behind a timestamp it has already seen.
+                    now_ms().max(o.timestamp.saturating_add(1))
                 };
                 track_unconfirmed(old, &mut o, from_device && !corrected);
             }
@@ -553,6 +556,21 @@ pub mod tests {
         assert!(!changed && o.revision == 1);
         let (o, changed) = s.merge("device.S", &fields! {"t" => 21}, 7, 1234, true);
         assert!(changed && o.revision == 7 && o.timestamp == 1234 && o.value["t"] == json!(21));
+    }
+
+    #[test]
+    fn local_changes_advance_past_the_bucket_when_the_clock_is_behind() {
+        let s = temp_store();
+        let future = now_ms() + 86_400_000;
+        s.merge("shared.S", &fields! {"target_temperature" => 20}, 7, future, true);
+        // A controller command, then the native client's next upload.
+        let (command, _) = s.merge("shared.S", &fields! {"target_temperature" => 21}, 0, 0, false);
+        let (upload, _) = s.merge("shared.S", &fields! {"current_temperature" => 22}, 0, 0, true);
+        assert_eq!((command.revision, command.timestamp), (8, future + 1));
+        assert_eq!((upload.revision, upload.timestamp), (9, future + 2));
+        let (unchanged, changed) = s.merge("shared.S", &fields! {"current_temperature" => 22}, 0, 0, true);
+        assert!(!changed);
+        assert_eq!((unchanged.revision, unchanged.timestamp), (9, future + 2));
     }
 
     #[test]
