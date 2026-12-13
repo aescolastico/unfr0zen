@@ -146,6 +146,7 @@ data:
                     </tbody>
                 </table>
             </div>
+            <p>To add another Matter controller while keeping the existing one, open sharing in the app already paired with the thermostat and enter that app's new sharing code in the second app. Sharing uses the existing IP network; the thermostat shows <b>Paired. Sharing open; use the code from your controller.</b> Its original QR code does not contain the temporary credentials for this window.</p>
             <p>Works alone or beside MQTT; needs Wi-Fi. The device name, shared with MQTT, is the name controllers show: Matter's node label, at most 32 bytes, <code>&lt;serial&gt;</code> standing for the serial. An install that gives a new one sets it; a name changed in the controller stays until then.</p>
             <h3>Pairing</h3>
             <p>Pairing code <code>0347-100-5534</code>, or one of your own with a valid check digit; <code>--matter-code</code> turns on Matter. Only the thermostat opens pairing: <b>Settings → Matter → Enable pairing</b> shows the QR and code and keeps the window open for 10 minutes, the unit awake meanwhile; <b>Cancel</b> closes it. The page then shows the outcome: <b>Paired</b>, <b>Pairing failed</b>, <b>Pairing timed out</b> or <b>Pairing cancelled</b>. A paired unit asks first: <b>Enable pairing → Forget and pair</b> (below).</p>

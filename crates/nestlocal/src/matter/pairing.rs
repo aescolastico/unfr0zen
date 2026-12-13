@@ -204,6 +204,7 @@ impl Replacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matter::attempt::tests::open_shared_window;
     use rs_matter::crypto::default_crypto;
     use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
     use rs_matter::dm::devices::test::DAC_PRIVKEY;
@@ -372,6 +373,36 @@ mod tests {
         assert!(!has_committed_fabrics(&matter, &kv).unwrap());
         add(&matter, &kv, true);
         assert!(has_committed_fabrics(&matter, &kv).unwrap());
+    }
+
+    #[test]
+    fn administrator_sharing_keeps_both_fabrics_without_replacement_intent() {
+        let store = Store::new();
+        let info = BasicInfoConfig::new();
+        let matter = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
+        let kv = matter.kv(DirKvBlobStore::new(store.0.clone()));
+        let first = add(&matter, &kv, true);
+        let mut replacement = Replacement::load(&store.0).unwrap();
+        open_shared_window(&matter, &kv, first, Some(1234));
+        let second = add(&matter, &kv, false);
+        assert!(replacement.finish(&matter, &kv).unwrap().is_empty());
+        assert_eq!(committed_fabrics(&matter, &kv).unwrap(), vec![first.get()]);
+
+        // CommissioningComplete saves the added fabric and closes the window.
+        matter.with_state(|state| FabricPersist::new(&kv).store(state.fabrics.get(second).unwrap())).unwrap();
+        matter.close_comm_window(&Notify).unwrap();
+        assert!(replacement.finish(&matter, &kv).unwrap().is_empty());
+        assert_eq!(fabrics(&matter), vec![first, second]);
+        assert_eq!(committed_fabrics(&matter, &kv).unwrap(), vec![first.get(), second.get()]);
+        assert!(!store.0.join("pairing-replacement.json").exists());
+
+        let restarted = Matter::new(&info, credentials().into(), &TEST_DEV_ATT, 5540);
+        let restarted_kv = restarted.kv(DirKvBlobStore::new(store.0.clone()));
+        restarted.startup(&restarted_kv).unwrap();
+        let mut replacement = Replacement::load(&store.0).unwrap();
+        assert!(replacement.finish(&restarted, &restarted_kv).unwrap().is_empty());
+        assert_eq!(fabrics(&restarted), vec![first, second]);
+        assert_eq!(committed_fabrics(&restarted, &restarted_kv).unwrap(), vec![first.get(), second.get()]);
     }
 
     #[test]

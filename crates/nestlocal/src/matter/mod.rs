@@ -742,6 +742,7 @@ fn run_network<C: NetworkController>(
         // stays on the menu's status line until the next one.
         let mut attempt: Option<attempt::Attempt> = None;
         let mut outcome: Option<attempt::Outcome> = None;
+        let mut sharing_open = false;
         // The settings menu asks before forgetting a controller only when there is one.
         let mut published_paired = None;
         loop {
@@ -823,36 +824,28 @@ fn run_network<C: NetworkController>(
             if let Some(current) = attempt.as_mut() {
                 let committed = pairing::committed_fabrics(&matter, &kv)?;
                 let fabrics: Vec<u8> = matter.with_state(|s| s.fabrics.iter().map(|f| f.fab_idx().get()).collect());
-                let pase = matter.with_state(|state| {
-                    state.sessions.iter().any(|session| {
-                        matches!(session.get_session_mode(), rs_matter::transport::session::SessionMode::Pase { .. })
-                    })
-                });
                 let seen = attempt::Seen {
                     open: !matches!(matter.comm_window_state(), CommWindowState::Closed),
-                    pase,
-                    bluetooth: ble::sleep_blocked(),
                     busy: matter.is_icd_busy(),
                     armed: matter.with_state(|s| s.failsafe.is_armed()),
                     fabrics: &fabrics,
                     committed: &committed,
                 };
                 if let Some(end) = current.step(std::time::Instant::now(), &seen, cancel) {
-                    if end == attempt::Outcome::Paired {
-                        matter.close_comm_window(&im)?;
-                    } else {
-                        pairing::revoke(&matter, &im)?;
-                    }
+                    end.finish(&matter, || pairing::revoke(&matter, &im))?;
                     logf!("matter: pairing ended: {}", end.status());
                     attempt = None;
                     outcome = Some(end);
                 }
             }
-            ble::want(attempt.is_some());
-            SLEEP_BLOCKED.store(
-                attempt.is_some() || !matches!(matter.comm_window_state(), CommWindowState::Closed),
-                std::sync::atomic::Ordering::SeqCst,
-            );
+            let window = matter.comm_window_state();
+            let sharing = matches!(window, CommWindowState::Open { opener: Some(_) });
+            if sharing != sharing_open {
+                logf!("matter: controller sharing window {}", if sharing { "opened" } else { "closed" });
+                sharing_open = sharing;
+            }
+            ble::want(attempt.is_some() && window.is_open_on_all_transports());
+            SLEEP_BLOCKED.store(attempt.is_some() || window.is_open(), std::sync::atomic::Ordering::SeqCst);
             let paired = pairing::has_committed_fabrics(&matter, &kv)?;
             if published_paired != Some(paired) {
                 match crate::nlclient::settings_ui::publish("matter.paired", if paired { b"1" } else { b"0" }) {
@@ -860,22 +853,7 @@ fn run_network<C: NetworkController>(
                     Err(e) => logf!("matter UI: {e}"),
                 }
             }
-            crate::nlclient::settings_ui::status(
-                "matter",
-                if let (None, Some(outcome)) = (&attempt, outcome) {
-                    outcome.status()
-                } else if matches!(matter.comm_window_state(), CommWindowState::Closed) {
-                    if paired {
-                        "Paired. Enable pairing to replace the controller."
-                    } else {
-                        "Ready to pair."
-                    }
-                } else if paired {
-                    "Pairing open. Already paired; scan to replace the controller."
-                } else {
-                    "Pairing open. Scan in your Matter app."
-                },
-            );
+            crate::nlclient::settings_ui::status("matter", attempt::status(window, attempt.is_some(), outcome, paired));
             async_io::Timer::after(Duration::from_secs(1)).await;
         }
         #[allow(unreachable_code)]

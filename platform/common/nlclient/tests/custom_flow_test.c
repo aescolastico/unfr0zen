@@ -61,6 +61,15 @@ static void matter_refresh_test(void) {
         assert(custom_matter_refresh(&f, outcomes[i], 0, &started, 3));
         assert(f.page == CUSTOM_MATTER && !f.action_failed);
     }
+    /* A controller can open sharing before this screen sees completion.
+     * Leave the original QR page: sharing uses the controller's new code. */
+    const char *sharing = "Paired. Sharing open; use the code from your controller.";
+    f.page = CUSTOM_MATTER_PAIRING;
+    started = 1;
+    assert(custom_matter_refresh(&f, sharing, 0, &started, 3));
+    assert(f.page == CUSTOM_MATTER && !f.action_failed);
+    assert(!custom_matter_refresh(&f, sharing, 0, &started, 4));
+    assert(f.page == CUSTOM_MATTER);
     f.page = CUSTOM_ZIGBEE_PAIRING;
     assert(!custom_matter_refresh(&f, paired, 0, &started, 3));
     assert(f.page == CUSTOM_ZIGBEE_PAIRING);

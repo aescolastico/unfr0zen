@@ -183,9 +183,11 @@ pub async fn run(matter: &Matter<'_>, serial: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matter::attempt::tests::open_shared_window;
     use rs_matter::crypto::default_crypto;
     use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT};
     use rs_matter::dm::{clusters::basic_info::BasicInfoConfig, AttrChangeNotifier};
+    use rs_matter::persist::DirKvBlobStore;
     use rs_matter::sc::pase::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
     use rs_matter::BasicCommData;
 
@@ -237,5 +239,47 @@ mod tests {
         assert!(txt.windows(19).any(|bytes| bytes == b"\x12DN=Nest Thermostat"));
         matter.close_comm_window(&Notify).unwrap();
         assert!(services(&matter).unwrap().is_empty());
+    }
+
+    #[test]
+    fn administrator_window_advertises_its_fresh_discriminator_and_enhanced_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let info = BasicInfoConfig::new();
+        let comm = BasicCommData {
+            password: Spake2pVerifierPassword::new_from_ref(Spake2pVerifierPasswordRef::new(
+                &20202021u32.to_le_bytes(),
+            )),
+            discriminator: 3840,
+        };
+        let matter = Matter::new(&info, comm.into(), &TEST_DEV_ATT, 5540);
+        let kv = matter.kv(DirKvBlobStore::new(dir.path().into()));
+        let first = matter.with_state(|state| state.fabrics.add_with_post_init(|_| Ok(())).unwrap().fab_idx());
+
+        for discriminator in [1234, 2345] {
+            open_shared_window(&matter, &kv, first, Some(discriminator));
+            let announced = services(&matter).unwrap();
+            let service = announced.iter().find(|service| service.kind == "_matterc._udp").unwrap();
+            let mut words = service.add.split_whitespace();
+            let subtypes: Vec<_> = words.nth(5).unwrap().split(',').collect();
+            assert!(subtypes.contains(&format!("_L{discriminator}").as_str()));
+            assert!(subtypes.contains(&format!("_S{}", discriminator >> 8).as_str()));
+            assert!(!subtypes.contains(&"_L3840"));
+            let hex = words.last().unwrap();
+            let bytes: Vec<_> =
+                (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+            let mut remaining = bytes.as_slice();
+            let mut records = Vec::new();
+            while let Some((&len, rest)) = remaining.split_first() {
+                let (record, rest) = rest.split_at(usize::from(len));
+                records.push(std::str::from_utf8(record).unwrap());
+                remaining = rest;
+            }
+            assert!(records.contains(&format!("D={discriminator}").as_str()));
+            assert!(records.contains(&"CM=2"));
+            assert!(!records.contains(&"D=3840"));
+            assert!(!records.contains(&"CM=1"));
+            matter.close_comm_window(&Notify).unwrap();
+            assert!(!services(&matter).unwrap().iter().any(|service| service.kind == "_matterc._udp"));
+        }
     }
 }
