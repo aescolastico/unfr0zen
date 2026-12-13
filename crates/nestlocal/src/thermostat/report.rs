@@ -1,7 +1,8 @@
 //! How far the unit's own readings move before they are reported. They
 //! change by hundredths every few minutes, and each report costs radio
 //! time on a unit that may run on its battery: the battery goes out on a
-//! whole percent's change, a temperature on 0.1 °C and the humidity on 1 %,
+//! whole percent's change or a charge-level transition, a temperature on
+//! 0.1 °C and the humidity on 1 %,
 //! each counted from the value last reported, so a slow drift still goes
 //! out once it adds up. Every other field goes out on any change.
 
@@ -18,8 +19,16 @@ pub const READINGS: [&str; 5] =
 pub fn moved(field: &str, before: Option<&Value>, after: Option<&Value>) -> bool {
     let step = match field {
         "battery_level" => {
-            let percent = |v| number(v).map(crate::system::power::percent);
-            return match (percent(before), percent(after)) {
+            let charge = |v| {
+                number(v).map(|volts| {
+                    (
+                        crate::system::power::percent(volts),
+                        volts < crate::system::power::LOW,
+                        volts < crate::system::power::EMPTY,
+                    )
+                })
+            };
+            return match (charge(before), charge(after)) {
                 (Some(b), Some(a)) => b != a,
                 _ => before != after,
             };
@@ -75,6 +84,8 @@ mod tests {
         assert!(!m("battery_level", json!(3.7), json!(3.701)));
         assert!(m("battery_level", json!(3.7), json!(3.705)));
         assert!(!m("battery_level", json!(3.92), json!(3.95)), "full either way");
+        assert!(m("battery_level", json!(3.6001), json!(3.5999)), "warning changed within one percent");
+        assert!(m("battery_level", json!(3.4999), json!(3.5001)), "critical changed within one percent");
         assert!(m("target_temperature", json!(20.0), json!(20.01)), "not a reading");
         assert!(m("current_temperature", Value::Null, json!(20.0)), "a first value");
         assert!(moved("current_humidity", None, Some(&json!(40))));
